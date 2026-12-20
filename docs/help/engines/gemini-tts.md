@@ -54,6 +54,12 @@ When the daily limit is reached, or Google reports that the daily quota is used 
 
 Leave both limits at 0 to keep the previous behaviour, where only Google's responses pace requests.
 
+**Reuse earlier takes** keeps generated Gemini audio on this computer, up to the size you set, and reuses a take when the same text is rendered again with the same model, voice and direction. Re-running a chapter, or re-tagging part of it, then sends requests only for passages that changed. Speed and pitch are applied after the cache, so changing them still reuses the take. **Regenerate** in review always asks Google for a new take and stores that one instead. Audio takes about 3 MB per minute; the oldest unused takes are removed first. Set 0 to turn it off.
+
+Google server errors that are usually temporary (500, 502, 503, 504 and request timeouts) are retried with a short wait before the chunk fails.
+
+The queue shows each job's provider requests, tokens reported by Google and chunks reused from the cache.
+
 Longer requests mean fewer of them, but very long single requests have been reported to change voice partway through. Keep **Target chunk size** moderate (around 1,000–1,500 characters) and listen to a sample chapter.
 
 ## Troubleshooting

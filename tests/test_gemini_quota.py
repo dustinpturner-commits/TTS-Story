@@ -318,3 +318,127 @@ def test_settings_reach_engine_and_text_processor(monkeypatch, tmp_path):
     assert defaults.merge_adjacent_segments is False
     for key in ('gemini_tts_merge_passages', 'gemini_tts_rpm_limit', 'gemini_tts_rpd_limit'):
         assert key in app_module.DEFAULT_CONFIG
+
+
+def ok_with_usage(prompt=12, out=600):
+    response = ok()
+    body = response.json()
+    body['usageMetadata'] = {'promptTokenCount': prompt, 'candidatesTokenCount': out, 'totalTokenCount': prompt + out}
+    return SimpleNamespace(status_code=200, headers={}, json=lambda: body)
+
+
+@pytest.mark.parametrize('status', [500, 502, 503, 504])
+def test_server_errors_are_retried(status):
+    error = SimpleNamespace(status_code=status, headers={}, json=lambda: {'error': {'message': 'overloaded'}})
+    request = Mock(side_effect=[error, ok()])
+    e = engine(request)
+    assert e.generate_audio('Hello')[:4] == b'RIFF'
+    assert request.call_count == 2
+
+
+def test_server_error_gives_up_after_retries():
+    from src.engines.gemini_tts_engine import GeminiTTSError
+    error = SimpleNamespace(status_code=503, headers={}, json=lambda: {'error': {'message': 'overloaded'}})
+    request = Mock(side_effect=[error, error, error])
+    with pytest.raises(GeminiTTSError, match='503'):
+        engine(request, max_retries=2).generate_audio('Hello')
+    assert request.call_count == 3
+
+
+def test_client_errors_are_not_retried():
+    from src.engines.gemini_tts_engine import GeminiTTSError
+    bad = SimpleNamespace(status_code=400, headers={}, json=lambda: {'error': {'message': 'bad'}})
+    request = Mock(side_effect=[bad, ok()])
+    with pytest.raises(GeminiTTSError):
+        engine(request).generate_audio('Hello')
+    assert request.call_count == 1
+
+
+def batch(e, tmp_path, segments, voice='Kore'):
+    seen = []
+    files = e.generate_batch(segments, {'narrator': {'voice': voice}}, tmp_path / 'out',
+                             chunk_cb=lambda i, meta, path: seen.append(meta))
+    return files, seen
+
+
+def test_cache_reuses_identical_takes_and_reports_usage(tmp_path):
+    from src.engines import audio_cache
+    audio_cache.reset_registry_for_tests()
+    request = Mock(side_effect=[ok_with_usage(), ok_with_usage()])
+    e = engine(request, audio_cache_dir=tmp_path / 'cache', audio_cache_max_mb=5)
+    segments = [{'speaker': 'narrator', 'chunks': ['One.', 'Two.']}]
+    _, first = batch(e, tmp_path, segments)
+    assert request.call_count == 2
+    assert first[0]['usage'] == {'requests': 1, 'input_tokens': 12, 'output_tokens': 600}
+    _, second = batch(e, tmp_path, segments)
+    assert request.call_count == 2  # nothing sent the second time
+    assert all(meta['usage'].get('cache_hit') and meta['usage']['requests'] == 0 for meta in second)
+
+
+def test_cache_key_includes_voice_direction_and_model(tmp_path):
+    from src.engines import audio_cache
+    audio_cache.reset_registry_for_tests()
+    request = Mock(side_effect=[ok() for _ in range(4)])
+    e = engine(request, audio_cache_dir=tmp_path / 'cache', audio_cache_max_mb=5)
+    batch(e, tmp_path, [{'speaker': 'narrator', 'chunks': ['Same.']}])
+    batch(e, tmp_path, [{'speaker': 'narrator', 'chunks': ['Same.']}], voice='Puck')
+    batch(e, tmp_path, [{'speaker': 'narrator', 'chunks': ['Same.'], 'delivery_instruction': 'Whisper.'}])
+    lite = engine(request, engine_name='gemini_tts_lite', audio_cache_dir=tmp_path / 'cache', audio_cache_max_mb=5)
+    batch(lite, tmp_path, [{'speaker': 'narrator', 'chunks': ['Same.']}])
+    assert request.call_count == 4
+
+
+def test_fresh_take_bypasses_and_replaces_cache(tmp_path):
+    from src.engines import audio_cache
+    audio_cache.reset_registry_for_tests()
+    request = Mock(side_effect=[ok(), ok()])
+    e = engine(request, audio_cache_dir=tmp_path / 'cache', audio_cache_max_mb=5)
+    batch(e, tmp_path, [{'speaker': 'narrator', 'chunks': ['Again.']}])
+    batch(e, tmp_path, [{'speaker': 'narrator', 'chunks': ['Again.'], 'fresh_take': True}])
+    assert request.call_count == 2
+    batch(e, tmp_path, [{'speaker': 'narrator', 'chunks': ['Again.']}])
+    assert request.call_count == 2
+
+
+def test_cache_off_by_default(tmp_path):
+    request = Mock(side_effect=[ok(), ok()])
+    e = engine(request)
+    assert e.audio_cache is None
+    batch(e, tmp_path, [{'speaker': 'narrator', 'chunks': ['x.']}])
+    batch(e, tmp_path, [{'speaker': 'narrator', 'chunks': ['x.']}])
+    assert request.call_count == 2
+
+
+def test_cache_evicts_least_recently_used(tmp_path):
+    import os, time as _time
+    from src.engines.audio_cache import AudioChunkCache
+    wav = wav_bytes()
+    cache = AudioChunkCache(tmp_path, max_bytes=len(wav) * 3)
+    for index, key in enumerate(['a' * 64, 'b' * 64, 'c' * 64]):
+        cache.put(key, wav)
+        os.utime(cache._path(key), (1000 + index, 1000 + index))
+    assert cache.get('a' * 64) is not None  # touch: now most recent
+    cache.put('d' * 64, wav)
+    assert cache.get('b' * 64) is None
+    assert cache.get('a' * 64) is not None and cache.get('d' * 64) is not None
+    assert cache.get('f' * 64) is None
+
+
+def test_job_records_usage_totals(monkeypatch):
+    import app as app_module
+    monkeypatch.setattr(app_module, 'jobs', {'j': {'status': 'processing'}})
+    app_module._record_tts_usage('j', {'requests': 2, 'input_tokens': 10, 'output_tokens': 500})
+    app_module._record_tts_usage('j', {'requests': 0, 'cache_hit': True})
+    app_module._record_tts_usage('j', None)
+    assert app_module.jobs['j']['tts_usage'] == {'chunks': 2, 'requests': 2, 'input_tokens': 10,
+                                                 'output_tokens': 500, 'cache_hits': 1}
+    assert app_module._serialize_job_payload(app_module.jobs['j'])['tts_usage']['chunks'] == 2
+
+
+def test_cache_setting_reaches_engine(monkeypatch, tmp_path):
+    import app as app_module
+    monkeypatch.setattr(app_module, 'GEMINI_TTS_QUOTA_FILE', tmp_path / 'q.json')
+    monkeypatch.setattr(app_module, 'GEMINI_TTS_AUDIO_CACHE_DIR', tmp_path / 'cache')
+    config = {**app_module.DEFAULT_CONFIG, 'gemini_tts_api_key': 'k', 'gemini_tts_audio_cache_mb': 64}
+    assert app_module._create_engine('gemini_tts', config).audio_cache.max_bytes == 64 * 1024 * 1024
+    assert app_module._create_engine('gemini_tts', {**config, 'gemini_tts_audio_cache_mb': 0}).audio_cache is None

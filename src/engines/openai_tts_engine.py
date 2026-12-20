@@ -313,9 +313,12 @@ class OpenAITTSEngine(TtsEngineBase):
         if callable(progress_cb):
             progress_cb()
         if callable(chunk_cb):
-            chunk_cb(item["order_index"], {key: item[key] for key in (
+            metadata = {key: item[key] for key in (
                 "speaker", "text", "segment_index", "chunk_index", "order_index"
-            )}, path)
+            )}
+            if item.get("usage"):
+                metadata["usage"] = dict(item["usage"])
+            chunk_cb(item["order_index"], metadata, path)
 
     @staticmethod
     def _required(value: Any, label: str) -> str:

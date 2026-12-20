@@ -200,6 +200,15 @@
     white-space: nowrap;
 }
 
+#queue-tab .queue-job-note {
+    overflow: hidden;
+    color: var(--st-text-3);
+    font-size: 12px;
+    line-height: 1.4;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 #queue-tab .queue-output {
     display: block;
     color: var(--st-text-3);

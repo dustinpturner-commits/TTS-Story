@@ -7,7 +7,7 @@ window.ensureGeminiVoiceOption = (select, id) => {
     }
 };
 const geminiTtsDefaults = {api_key: '', default_voice: 'Kore', instructions: '', timeout: 180, max_parallel: 1, chunk_size: 1000,
-    merge_passages: false, rpm_limit: 0, rpd_limit: 0};
+    merge_passages: false, rpm_limit: 0, rpd_limit: 0, audio_cache_mb: 0};
 const geminiTtsInput = key => document.getElementById('gemini-tts-' + key.replaceAll('_', '-'));
 function renderGeminiSettingsVoices(voices) {
     const select = geminiTtsInput('default_voice');

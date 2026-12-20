@@ -1198,6 +1198,15 @@ function createQueueItem(jobId) {
     return item;
 }
 
+function queueUsageLabel(usage) {
+    if (!usage || typeof usage !== 'object') return '';
+    const n = (value) => Number(value || 0).toLocaleString();
+    const parts = [`${n(usage.requests)} provider requests`];
+    if (usage.input_tokens || usage.output_tokens) parts.push(`${n(usage.input_tokens)} in / ${n(usage.output_tokens)} out tokens`);
+    if (usage.cache_hits) parts.push(`${n(usage.cache_hits)} chunks reused`);
+    return parts.join(' · ');
+}
+
 function queueQuotaResumeLabel(value) {
     const when = new Date(value);
     if (Number.isNaN(when.getTime())) return 'Waiting for the provider quota to reset';
@@ -1222,7 +1231,8 @@ function renderQueueRowCells(job) {
                 <span class="queue-job-title" title="${queueEscapeHtml(fullTitle)}"><span class="queue-job-name">${queueEscapeHtml(title.main)}</span>${title.sub ? `<span class="queue-job-sub"> · ${queueEscapeHtml(title.sub)}</span>` : ''}</span>
                 <span class="queue-job-id" title="Job ID ${queueEscapeHtml(jobId)}">${queueEscapeHtml(jobId.substring(0, 8))}</span>
                 ${status === 'failed' && error ? `<span class="queue-job-error" title="${queueEscapeHtml(error)}">${queueEscapeHtml(error.split(/\r?\n/)[0])}</span>` : ''}
-                ${status === 'paused' && job.quota_resume_at ? `<span class="queue-job-error" title="${queueEscapeHtml(error)}">${queueEscapeHtml(queueQuotaResumeLabel(job.quota_resume_at))}</span>` : ''}
+                ${status === 'paused' && job.quota_resume_at ? `<span class="queue-job-note" title="${queueEscapeHtml(error)}">${queueEscapeHtml(queueQuotaResumeLabel(job.quota_resume_at))}</span>` : ''}
+                ${queueUsageLabel(job.tts_usage) ? `<span class="queue-job-note">${queueEscapeHtml(queueUsageLabel(job.tts_usage))}</span>` : ''}
             </div>`,
         progress: renderJobProgress(job),
         output: `<span class="queue-output" title="${outputLabel}">${outputLabel}</span>`,

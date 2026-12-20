@@ -248,6 +248,8 @@ PROJECTS_FILE = Path(__file__).resolve().parent / "data" / "projects.json"
 ENGINE_FIRST_RUN_NOTICE_FILE = Path(__file__).resolve().parent / "data" / "engine-first-run.json"
 # Daily Gemini TTS request counts per key hash and model (no secrets stored).
 GEMINI_TTS_QUOTA_FILE = Path(__file__).resolve().parent / "data" / "gemini_tts_quota.json"
+# Reusable provider audio keyed by model, voice, direction and text.
+GEMINI_TTS_AUDIO_CACHE_DIR = Path(__file__).resolve().parent / "data" / "tts_cache" / "gemini"
 ENGINE_FIRST_RUN_NOTICE_LOCK = threading.Lock()
 FIRST_RUN_MARKER = Path(__file__).resolve().parent / ".first_run_pending"
 ENGINE_INSTALL_LOG_DIR = Path(__file__).resolve().parent / "data" / "engine-installs"
@@ -392,6 +394,8 @@ DEFAULT_CONFIG = {
     "gemini_tts_merge_passages": False,
     "gemini_tts_rpm_limit": 0,
     "gemini_tts_rpd_limit": 0,
+    # Reuse identical earlier takes instead of paying again (MB on disk, 0 = off).
+    "gemini_tts_audio_cache_mb": 0,
     "breeze_api_model": "breeze-tts-2",
     "breeze_api_default_voice": "",
     "breeze_api_instructions": "",
@@ -2028,6 +2032,8 @@ def _perform_chunk_regeneration(
             "chunks": spoken_parts,
             "emotion": direction or None,
             "delivery_instruction": direction,
+            # Review regeneration always asks for a new take, never a cached one.
+            "fresh_take": True,
         }] if spoken_parts else []
         engine_name = _normalize_engine_name(config_snapshot.get("tts_engine"))
         if engine_name == "index_tts":
@@ -2390,7 +2396,7 @@ def _serialize_job_payload(job_entry: Dict[str, Any]) -> Dict[str, Any]:
     payload = dict(job_entry.get("job_payload") or {})
     if not isinstance(payload, dict):
         payload = {}
-    for key in ("timing_metrics", "started_at", "completed_at", "job_type", "quota_resume_at"):
+    for key in ("timing_metrics", "started_at", "completed_at", "job_type", "quota_resume_at", "tts_usage"):
         value = job_entry.get(key)
         if value is not None:
             payload[key] = value
@@ -2558,7 +2564,7 @@ def _load_jobs_from_db() -> Dict[str, Dict[str, Any]]:
             "regen_tasks": {},
         }
         _extra = loaded[job_id]["job_payload"]
-        for key in ("timing_metrics", "started_at", "completed_at", "word_replacements", "job_type", "quota_resume_at"):
+        for key in ("timing_metrics", "started_at", "completed_at", "word_replacements", "job_type", "quota_resume_at", "tts_usage"):
             if key in _extra:
                 loaded[job_id][key] = _extra[key]
     return loaded
@@ -3111,7 +3117,9 @@ def _create_engine(engine_name: str, config: Dict) -> TtsEngineBase:
             max_parallel=config.get('gemini_tts_max_parallel', 1), max_retries=2,
             rpm_limit=_coerce_int(config.get('gemini_tts_rpm_limit'), minimum=0, maximum=100000, fallback=0),
             rpd_limit=_coerce_int(config.get('gemini_tts_rpd_limit'), minimum=0, maximum=10000000, fallback=0),
-            quota_state_path=GEMINI_TTS_QUOTA_FILE)
+            quota_state_path=GEMINI_TTS_QUOTA_FILE,
+            audio_cache_dir=GEMINI_TTS_AUDIO_CACHE_DIR,
+            audio_cache_max_mb=_coerce_int(config.get('gemini_tts_audio_cache_mb'), minimum=0, maximum=1000000, fallback=0))
     if engine_name == "breeze_api":
         return BreezeAPIEngine(
             config.get("breeze_api_key", ""), model_id=config.get("breeze_api_model") or "breeze-tts-2",
@@ -5162,6 +5170,27 @@ def _run_queued_job(job_data: Dict[str, Any], *, cloud_slot: bool = False) -> No
 
 
 QUOTA_RESUME_CHECK_SECONDS = 30.0
+_TTS_USAGE_FIELDS = ("requests", "input_tokens", "output_tokens", "thinking_tokens")
+
+
+def _record_tts_usage(job_id: str, usage: Any) -> None:
+    """Add one chunk's provider usage (requests, tokens, cache reuse) to its job."""
+    if not isinstance(usage, dict) or not usage:
+        return
+    with queue_lock:
+        entry = jobs.get(job_id)
+        if entry is None:
+            return
+        totals = dict(entry.get("tts_usage") or {})
+        totals["chunks"] = int(totals.get("chunks") or 0) + 1
+        if usage.get("cache_hit"):
+            totals["cache_hits"] = int(totals.get("cache_hits") or 0) + 1
+        for field in _TTS_USAGE_FIELDS:
+            value = usage.get(field)
+            if isinstance(value, (int, float)):
+                totals[field] = int(totals.get(field) or 0) + int(value)
+        entry["tts_usage"] = totals
+
 
 
 def _quota_resume_due(job_entry: Dict[str, Any], now: Optional[datetime] = None) -> bool:
@@ -5996,6 +6025,7 @@ def _process_audio_job(job_data):
                             descriptor = None
                 if descriptor is None:
                     raise RuntimeError("Could not map a rendered TTS chunk to its source text")
+                _record_tts_usage(job_id, _segment.get("usage"))
 
                 render_order = int(descriptor["render_order_index"])
                 with rendered_callback_lock:
@@ -14311,6 +14341,7 @@ def get_queue():
                         "last_completed_chunk_index": job_info.get("last_completed_chunk_index"),
                         "interrupted_at": job_info.get("interrupted_at"),
                         "quota_resume_at": job_info.get("quota_resume_at"),
+                        "tts_usage": job_info.get("tts_usage"),
                         "full_story_requested": job_info.get("full_story_requested", False),
                         "review_mode": job_info.get("review_mode", False),
                         "review_has_active_regen": job_info.get("review_mode", False) and _has_active_regen_tasks(job_info),

@@ -10,6 +10,7 @@ from .openai_tts_engine import OpenAITTSEngine
 from .cloud_audio import apply_wav_effects
 from ..audio_effects import VoiceFXSettings
 from .gemini_quota import GeminiQuotaExhausted, classify_rate_limit, get_budget
+from .audio_cache import cache_key, get_cache
 
 logger = logging.getLogger(__name__)
 GEMINI_TTS_MODELS = {
@@ -102,8 +103,11 @@ class GeminiTTSEngine(OpenAITTSEngine):
     name = "gemini_tts"
     capabilities = EngineCapabilities(False, True, None)
 
+    # Google server errors that are usually temporary (overloaded, timeout).
+    RETRYABLE_STATUS = frozenset({408, 500, 502, 503, 504})
+
     def __init__(self, api_key="", *, engine_name="gemini_tts", rpm_limit=0, rpd_limit=0,
-                 quota_state_path=None, **kwargs):
+                 quota_state_path=None, audio_cache_dir=None, audio_cache_max_mb=0, **kwargs):
         if not str(api_key or "").strip():
             raise GeminiTTSError("Configure an API key in Settings → Gemini TTS.")
         kwargs.setdefault('default_voice', 'Kore')
@@ -114,6 +118,8 @@ class GeminiTTSEngine(OpenAITTSEngine):
         self.rpm_limit = max(0, int(rpm_limit or 0))
         self.rpd_limit = max(0, int(rpd_limit or 0))
         self.budget = get_budget(self.api_key, self.model_id, quota_state_path)
+        max_mb = max(0, int(audio_cache_max_mb or 0))
+        self.audio_cache = get_cache(audio_cache_dir, max_mb * 1024 * 1024) if audio_cache_dir and max_mb else None
 
     @property
     def headers(self):
@@ -124,9 +130,16 @@ class GeminiTTSEngine(OpenAITTSEngine):
         for item in items:
             segment = segments[item["segment_index"]]
             direction = segment.get("delivery_instruction", segment.get("emotion"))
+            extra = dict(item["assignment"].extra)
             if direction is not None:
-                item["assignment"] = replace(item["assignment"], extra={
-                    **item["assignment"].extra, "delivery_instruction": direction})
+                extra["delivery_instruction"] = direction
+            # Per-item holders: token usage reported back through chunk
+            # callbacks, and "fresh take" for review regeneration.
+            item["usage"] = {}
+            extra["_usage_sink"] = item["usage"]
+            if segment.get("fresh_take"):
+                extra["_fresh_take"] = True
+            item["assignment"] = replace(item["assignment"], extra=extra)
         return items
 
     def _synthesize(self, text, assignment, *, fallback_speed):
@@ -146,11 +159,33 @@ class GeminiTTSEngine(OpenAITTSEngine):
         payload = {"contents": [{"role": "user", "parts": [part]}],
                    "generationConfig": {"responseModalities": ["AUDIO"],
                                         "speechConfig": {"voiceConfig": {"voice": voice}}}}
+        sink = extra.get("_usage_sink")
+        sink = sink if isinstance(sink, dict) else {}
+        key = cache_key(engine="gemini_tts", model=self.model_id, voice=voice, style=style, text=text)
+        wav = None
+        if self.audio_cache is not None and not extra.get("_fresh_take"):
+            wav = self.audio_cache.get(key)
+            if wav is not None:
+                sink.update(cache_hit=True, requests=0)
+        if wav is None:
+            wav = self._request_audio(payload, voice, sink)
+            if self.audio_cache is not None:
+                self.audio_cache.put(key, wav)
+        original = VoiceFXSettings.from_payload(assignment.fx_payload)
+        speed = self._clamp(assignment.speed_override if assignment.speed_override is not None else fallback_speed, .25, 4, 1)
+        fx = VoiceFXSettings(pitch_semitones=original.pitch_semitones if original else 0,
+                             tone=original.tone if original else "neutral", speed=speed)
+        return apply_wav_effects(wav, None if fx.is_identity() else fx)
+
+    def _request_audio(self, payload, voice, sink):
+        """Send one request (with retries) and return mono PCM WAV before effects."""
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_id}:generateContent"
+        sink["requests"] = 0
         for attempt in range(self.max_retries + 1):
             # Raises GeminiQuotaExhausted, without sending, once the day's
             # budget is spent; the job layer pauses until the reset.
             self.budget.acquire(self.rpm_limit, self.rpd_limit)
+            sink["requests"] += 1
             try:
                 response = self._request("POST", url, headers=self.headers, json=payload, timeout=(10, self.timeout), allow_redirects=False)
             except requests.RequestException as exc:
@@ -163,6 +198,9 @@ class GeminiTTSEngine(OpenAITTSEngine):
                     delay = suggested if suggested is not None else 2 ** attempt
                     self._sleep(max(0, min(delay, 60)))
                     continue
+            elif response.status_code in self.RETRYABLE_STATUS and attempt < self.max_retries:
+                self._sleep(min(2 ** (attempt + 1), 60))
+                continue
             if not 200 <= response.status_code < 300:
                 try:
                     detail = str(response.json().get("error", {}).get("message", ""))
@@ -185,9 +223,12 @@ class GeminiTTSEngine(OpenAITTSEngine):
             wav = self._audio_converter(raw, input_format="wav", sample_rate=None, channels=1)
         except (KeyError, ValueError, TypeError) as exc:
             raise GeminiTTSError("Gemini TTS returned invalid audio data.") from exc
-        logger.info("Gemini TTS completed model=%s voice=%s usage=%s", self.model_id, voice, data.get("usageMetadata", {}))
-        original = VoiceFXSettings.from_payload(assignment.fx_payload)
-        speed = self._clamp(assignment.speed_override if assignment.speed_override is not None else fallback_speed, .25, 4, 1)
-        fx = VoiceFXSettings(pitch_semitones=original.pitch_semitones if original else 0,
-                             tone=original.tone if original else "neutral", speed=speed)
-        return apply_wav_effects(wav, None if fx.is_identity() else fx)
+        usage = data.get("usageMetadata") or {}
+        logger.info("Gemini TTS completed model=%s voice=%s usage=%s", self.model_id, voice, usage)
+        if isinstance(usage, dict):
+            for field, name in (("promptTokenCount", "input_tokens"), ("candidatesTokenCount", "output_tokens"),
+                                ("thoughtsTokenCount", "thinking_tokens")):
+                value = usage.get(field)
+                if isinstance(value, (int, float)):
+                    sink[name] = int(value)
+        return wav
