@@ -6,7 +6,8 @@ window.ensureGeminiVoiceOption = (select, id) => {
         select.add(new Option(`Saved Google voice: ${id}`, id));
     }
 };
-const geminiTtsDefaults = {api_key: '', default_voice: 'Kore', instructions: '', timeout: 180, max_parallel: 1, chunk_size: 1000};
+const geminiTtsDefaults = {api_key: '', default_voice: 'Kore', instructions: '', timeout: 180, max_parallel: 1, chunk_size: 1000,
+    merge_passages: false, rpm_limit: 0, rpd_limit: 0};
 const geminiTtsInput = key => document.getElementById('gemini-tts-' + key.replaceAll('_', '-'));
 function renderGeminiSettingsVoices(voices) {
     const select = geminiTtsInput('default_voice');
@@ -28,7 +29,10 @@ window.loadGeminiTtsSettings = settings => {
                 geminiTtsInput(key).add(new Option(voice, voice));
             }
         }
-        if (geminiTtsInput(key)) geminiTtsInput(key).value = settings['gemini_tts_' + key] ?? fallback;
+        const input = geminiTtsInput(key);
+        if (!input) continue;
+        if (typeof fallback === 'boolean') input.checked = Boolean(settings['gemini_tts_' + key] ?? fallback);
+        else input.value = settings['gemini_tts_' + key] ?? fallback;
     }
 };
 window.refreshGeminiCatalogAfterSettingsSave = () => {
@@ -38,7 +42,9 @@ window.refreshGeminiCatalogAfterSettingsSave = () => {
     void window.loadGeminiTtsCatalog(true);
 };
 window.collectGeminiTtsSettings = () => Object.fromEntries(Object.entries(geminiTtsDefaults).map(([key, fallback]) => {
-    const raw = geminiTtsInput(key)?.value ?? fallback;
+    const input = geminiTtsInput(key);
+    if (typeof fallback === 'boolean') return ['gemini_tts_' + key, input ? Boolean(input.checked) : fallback];
+    const raw = input?.value ?? fallback;
     return ['gemini_tts_' + key, typeof fallback === 'number' ? Number(raw) : String(raw).trim()];
 }));
 let geminiCatalogPromise;

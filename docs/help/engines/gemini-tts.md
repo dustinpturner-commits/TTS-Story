@@ -40,6 +40,22 @@ Use the directed Strict Book Conversion prompts to keep delivery guidance in `[d
 
 In Library → Review chunks, inspect the engine, voice, spoken text and Voice direction before regenerating. Regeneration makes a new synthesis request and can incur charges; playing a saved preview does not create a new voice.
 
+## Small quotas: fewer requests and automatic pausing
+
+Google limits Gemini TTS by requests per minute (RPM) and requests per day (RPD) for each project and model, and new paid projects can have very small TTS allowances. Your project's actual numbers are on the **Rate limit** page in Google AI Studio. Each request counts once, whatever its length, so a book tagged into many short passages can use up a daily allowance after only a chapter or two.
+
+Under **Settings → Engines → Gemini TTS → Quota & request budget**:
+
+- **Merge consecutive passages by the same speaker** joins neighbouring passages that share a speaker and direction, up to **Target chunk size**, so each request carries more text. Passages with different directions, other speakers and pause markers are never joined. The setting is saved with each job, so it applies to jobs created after you change it.
+- **Requests per minute** paces requests so parallel requests and concurrent jobs stay under your RPM. Set it just under the limit shown in AI Studio.
+- **Requests per day** stops sending once the day's count is reached. Counts are kept per key and model, survive restarts, and reset at midnight Pacific time.
+
+When the daily limit is reached, or Google reports that the daily quota is used up, the job pauses instead of failing. Finished chunks are kept, the queue shows when it will resume, and it resumes automatically after the reset while TTS-Story is running (including after a restart). **Resume** tries earlier, but the job pauses again without sending anything while that key and model are still marked as used up for the day. **Cancel** stops it. A per-minute rate limit from Google is still retried after the delay it suggests.
+
+Leave both limits at 0 to keep the previous behaviour, where only Google's responses pace requests.
+
+Longer requests mean fewer of them, but very long single requests have been reported to change voice partway through. Keep **Target chunk size** moderate (around 1,000–1,500 characters) and listen to a sample chapter.
+
 ## Troubleshooting
 
 - **404 or unsupported engine after updating:** restart your own backend and reload the browser. Check that an older backend is not still serving the page.

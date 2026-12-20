@@ -32,7 +32,7 @@ import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache, wraps
 from pathlib import Path
 from time import perf_counter
@@ -168,6 +168,7 @@ from src.engines.localai_tts_engine import DEFAULT_LOCALAI_TTS_BASE_URL, LocalAI
 from src.engines.breeze_api_engine import BreezeAPIEngine, BreezeAPIError
 from src.engines.gemini_tts_engine import GeminiTTSEngine, GEMINI_TTS_MODELS, GEMINI_TTS_VOICES
 from src.engines.gemini_tts_engine import GeminiVoiceLibrary, is_gemini_voice
+from src.engines.gemini_quota import GeminiQuotaExhausted
 from src.breeze_productions import BreezeProductions, ProductionError
 from src.localai_tts_client import LocalAITTSDiscoveryError, discover_localai_tts_catalog
 from src.localai_voice_profiles import (
@@ -245,6 +246,8 @@ LLM_PROFILE_USAGE_FILE = Path("data/llm_profile_usage.json")
 LLM_PROFILE_USAGE_LOCK = threading.Lock()
 PROJECTS_FILE = Path(__file__).resolve().parent / "data" / "projects.json"
 ENGINE_FIRST_RUN_NOTICE_FILE = Path(__file__).resolve().parent / "data" / "engine-first-run.json"
+# Daily Gemini TTS request counts per key hash and model (no secrets stored).
+GEMINI_TTS_QUOTA_FILE = Path(__file__).resolve().parent / "data" / "gemini_tts_quota.json"
 ENGINE_FIRST_RUN_NOTICE_LOCK = threading.Lock()
 FIRST_RUN_MARKER = Path(__file__).resolve().parent / ".first_run_pending"
 ENGINE_INSTALL_LOG_DIR = Path(__file__).resolve().parent / "data" / "engine-installs"
@@ -385,6 +388,10 @@ DEFAULT_CONFIG = {
     "gemini_tts_timeout": 180,
     "gemini_tts_max_parallel": 1,
     "gemini_tts_chunk_size": 1000,
+    # Quota-aware options. Limits of 0 leave pacing to Google's own 429s.
+    "gemini_tts_merge_passages": False,
+    "gemini_tts_rpm_limit": 0,
+    "gemini_tts_rpd_limit": 0,
     "breeze_api_model": "breeze-tts-2",
     "breeze_api_default_voice": "",
     "breeze_api_instructions": "",
@@ -2383,7 +2390,7 @@ def _serialize_job_payload(job_entry: Dict[str, Any]) -> Dict[str, Any]:
     payload = dict(job_entry.get("job_payload") or {})
     if not isinstance(payload, dict):
         payload = {}
-    for key in ("timing_metrics", "started_at", "completed_at", "job_type"):
+    for key in ("timing_metrics", "started_at", "completed_at", "job_type", "quota_resume_at"):
         value = job_entry.get(key)
         if value is not None:
             payload[key] = value
@@ -2551,7 +2558,7 @@ def _load_jobs_from_db() -> Dict[str, Dict[str, Any]]:
             "regen_tasks": {},
         }
         _extra = loaded[job_id]["job_payload"]
-        for key in ("timing_metrics", "started_at", "completed_at", "word_replacements", "job_type"):
+        for key in ("timing_metrics", "started_at", "completed_at", "word_replacements", "job_type", "quota_resume_at"):
             if key in _extra:
                 loaded[job_id][key] = _extra[key]
     return loaded
@@ -3101,7 +3108,10 @@ def _create_engine(engine_name: str, config: Dict) -> TtsEngineBase:
             default_voice=config.get('gemini_tts_default_voice') or 'Kore',
             instructions=config.get('gemini_tts_instructions') or '',
             timeout=config.get('gemini_tts_timeout', 180),
-            max_parallel=config.get('gemini_tts_max_parallel', 1), max_retries=2)
+            max_parallel=config.get('gemini_tts_max_parallel', 1), max_retries=2,
+            rpm_limit=_coerce_int(config.get('gemini_tts_rpm_limit'), minimum=0, maximum=100000, fallback=0),
+            rpd_limit=_coerce_int(config.get('gemini_tts_rpd_limit'), minimum=0, maximum=10000000, fallback=0),
+            quota_state_path=GEMINI_TTS_QUOTA_FILE)
     if engine_name == "breeze_api":
         return BreezeAPIEngine(
             config.get("breeze_api_key", ""), model_id=config.get("breeze_api_model") or "breeze-tts-2",
@@ -4857,7 +4867,9 @@ def _create_text_processor_for_engine(engine_name: str, chunk_size: int, config:
     if _normalize_engine_name(engine_name) in GEMINI_TTS_MODELS:
         limit = max(120, min(3000, int((config or {}).get('gemini_tts_chunk_size', 1000))))
         return TextProcessor(chunk_strategy='characters', char_soft_limit=limit,
-                             char_hard_limit=limit + 150, allow_sentence_overflow=True)
+                             char_hard_limit=limit + 150, allow_sentence_overflow=True,
+                             merge_adjacent_segments=_coerce_bool((config or {}).get('gemini_tts_merge_passages', False)),
+                             merge_char_limit=limit)
     if _normalize_engine_name(engine_name) == "breeze_api":
         limit = max(120, min(4000, int((config or {}).get("breeze_api_chunk_size", 1000))))
         return TextProcessor(chunk_strategy="characters", char_soft_limit=limit,
@@ -5149,13 +5161,65 @@ def _run_queued_job(job_data: Dict[str, Any], *, cloud_slot: bool = False) -> No
         job_queue.task_done()
 
 
+QUOTA_RESUME_CHECK_SECONDS = 30.0
+
+
+def _quota_resume_due(job_entry: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    raw = job_entry.get("quota_resume_at")
+    if job_entry.get("status") != "paused" or not raw:
+        return False
+    try:
+        resume_at = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return False
+    if resume_at.tzinfo is None:
+        resume_at = resume_at.replace(tzinfo=timezone.utc)
+    return resume_at <= (now or datetime.now(timezone.utc))
+
+
+def _resume_quota_paused_jobs(now: Optional[datetime] = None) -> List[str]:
+    """Requeue jobs that were paused for a provider quota whose reset has passed."""
+    resumed: List[str] = []
+    with queue_lock:
+        due = [job_id for job_id, entry in jobs.items() if _quota_resume_due(entry, now)]
+        for job_id in due:
+            entry = jobs[job_id]
+            pause_flags.pop(job_id, None)
+            resume_from = entry.get("resume_from_chunk_index")
+            if resume_from is None:
+                resume_from = entry.get("processed_chunks") or 0
+            entry["resume_from_chunk_index"] = int(resume_from or 0)
+            entry["status"] = "queued"
+            entry["paused_at"] = None
+            entry["interrupted_at"] = None
+            entry["error"] = None
+            entry["quota_resume_at"] = None
+            resumed.append(job_id)
+    for job_id in resumed:
+        with queue_lock:
+            entry = jobs.get(job_id)
+        if not entry:
+            continue
+        logger.info("Job %s: provider quota reset reached; resuming", job_id)
+        job_queue.put(_build_job_data_from_entry(job_id, entry))
+        _persist_job_state(job_id, force=True)
+    return resumed
+
+
 def process_job_worker():
     """Dispatch queued jobs, allowing a configurable number of cloud jobs concurrently."""
     global active_cloud_jobs
     logger.info("Job dispatcher thread started")
+    next_quota_check = 0.0
 
     while True:
         try:
+            if time.monotonic() >= next_quota_check:
+                next_quota_check = time.monotonic() + QUOTA_RESUME_CHECK_SECONDS
+                try:
+                    _resume_quota_paused_jobs()
+                except Exception as exc:  # Never stop dispatching over this.
+                    logger.warning("Quota auto-resume check failed: %s", exc)
             job_data = job_queue.get(timeout=1)
             if job_data is None:
                 job_queue.task_done()
@@ -6669,6 +6733,31 @@ def _process_audio_job(job_data):
                 job_entry['timing_metrics'] = timing.snapshot()
                 job_entry['eta_seconds'] = None
                 job_entry['last_update'] = datetime.now().isoformat()
+        _persist_job_state(job_id, force=True)
+        _persist_chunks_metadata(job_id, job_dir)
+        return
+    except GeminiQuotaExhausted as exc:
+        # Not a failure: the provider's daily allowance is spent. Keep every
+        # finished chunk, pause, and let the dispatcher resume after the reset.
+        resume_at = exc.resume_at.isoformat()
+        logger.info("Job %s paused for Gemini quota until %s", job_id, resume_at)
+        if job_log:
+            job_log.info("JOB PAUSED FOR QUOTA at chunk %d / %d until %s", processed_chunks, total_chunks, resume_at)
+        with queue_lock:
+            job_entry = jobs.get(job_id)
+            if job_entry:
+                job_entry['status'] = 'paused'
+                job_entry['paused_at'] = datetime.now().isoformat()
+                job_entry['quota_resume_at'] = resume_at
+                job_entry['error'] = str(exc)
+                job_entry['eta_seconds'] = None
+                job_entry['last_update'] = datetime.now().isoformat()
+                if 'timing' in locals():
+                    job_entry['timing_metrics'] = timing.snapshot()
+                job_entry['processed_chunks'] = processed_chunks
+                if processed_chunks > 0:
+                    job_entry['last_completed_chunk_index'] = processed_chunks - 1
+                job_entry['resume_from_chunk_index'] = processed_chunks
         _persist_job_state(job_id, force=True)
         _persist_chunks_metadata(job_id, job_dir)
         return
@@ -10812,6 +10901,7 @@ def resume_job(job_id: str):
                 job_entry["paused_at"] = None
                 job_entry["interrupted_at"] = None
                 job_entry["error"] = None
+                job_entry["quota_resume_at"] = None
         if already_completed:
             # Persistence takes queue_lock itself; never call it while holding
             # the non-reentrant lock or every queue/detail request will hang.
@@ -14220,6 +14310,7 @@ def get_queue():
                         "resume_from_chunk_index": job_info.get("resume_from_chunk_index"),
                         "last_completed_chunk_index": job_info.get("last_completed_chunk_index"),
                         "interrupted_at": job_info.get("interrupted_at"),
+                        "quota_resume_at": job_info.get("quota_resume_at"),
                         "full_story_requested": job_info.get("full_story_requested", False),
                         "review_mode": job_info.get("review_mode", False),
                         "review_has_active_regen": job_info.get("review_mode", False) and _has_active_regen_tasks(job_info),
@@ -15541,6 +15632,11 @@ if __name__ == '__main__':
     _init_jobs_db()
     _purge_stale_jobs()
     _restore_jobs_from_db()
+    with queue_lock:
+        _quota_paused = any(entry.get("quota_resume_at") and entry.get("status") == "paused" for entry in jobs.values())
+    if _quota_paused:
+        # Jobs paused for a provider quota resume on their own after a restart.
+        start_worker_thread()
     _archive_old_jobs()
     _cleanup_orphaned_chatterbox_voices()
     _auto_register_voice_prompt_files()

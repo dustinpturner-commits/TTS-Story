@@ -31,6 +31,8 @@ class TextProcessor:
         char_soft_limit: int = 450,
         char_hard_limit: int = 500,
         allow_sentence_overflow: bool = True,
+        merge_adjacent_segments: bool = False,
+        merge_char_limit: int = 0,
     ):
         """
         Initialize text processor
@@ -42,12 +44,19 @@ class TextProcessor:
             char_hard_limit: Hard ceiling per chunk
             allow_sentence_overflow: If true, a long sentence may exceed the
                 hard limit to end on sentence punctuation.
+            merge_adjacent_segments: Join consecutive passages by the same
+                speaker with the same direction into one segment, so
+                per-request APIs send fewer, larger requests.
+            merge_char_limit: Largest merged passage in characters
+                (defaults to the soft chunk limit).
         """
         self.chunk_size = chunk_size
         self.chunk_strategy = (chunk_strategy or "words").lower()
         self.char_soft_limit = max(1, char_soft_limit or 450)
         self.char_hard_limit = max(self.char_soft_limit, char_hard_limit or 500)
         self.allow_sentence_overflow = bool(allow_sentence_overflow)
+        self.merge_adjacent_segments = bool(merge_adjacent_segments)
+        self.merge_char_limit = max(0, int(merge_char_limit or 0)) or self.char_soft_limit
         # Support both [speakerN] and [name] formats (e.g., [narrator], [john], etc.)
         self.speaker_pattern = r'\[([a-zA-Z0-9_\-]+)\](.*?)\[/\1\]'
         # [direction] is the preferred form; [emotion] remains compatible.
@@ -158,6 +167,39 @@ class TextProcessor:
                 
         return segments
         
+    _NO_DIRECTION = object()
+
+    @classmethod
+    def merge_speaker_segments(cls, segments: List[Dict], char_limit: int) -> List[Dict]:
+        """Join consecutive passages that would be voiced identically.
+
+        Two neighbours merge only when they share the speaker and the exact
+        direction (or both have none), neither is a standalone pause marker,
+        and the joined text fits ``char_limit``. Passages are joined with a
+        blank line so paragraph breaks survive. Nothing is dropped or reordered.
+        """
+        merged: List[Dict] = []
+        for segment in segments:
+            previous = merged[-1] if merged else None
+            if previous is not None and cls._can_merge(previous, segment, char_limit):
+                previous["text"] = previous["text"].rstrip() + "\n\n" + segment["text"].lstrip()
+                continue
+            merged.append(dict(segment))
+        return merged
+
+    @classmethod
+    def _can_merge(cls, first: Dict, second: Dict, char_limit: int) -> bool:
+        if first.get("speaker") != second.get("speaker"):
+            return False
+        for key in ("emotion", "delivery_instruction"):
+            if first.get(key, cls._NO_DIRECTION) != second.get(key, cls._NO_DIRECTION):
+                return False
+        first_text = str(first.get("text") or "")
+        second_text = str(second.get("text") or "")
+        if pause_seconds_for_text(first_text.strip()) is not None or pause_seconds_for_text(second_text.strip()) is not None:
+            return False
+        return len(first_text.rstrip()) + 2 + len(second_text.lstrip()) <= char_limit
+
     def chunk_text(
         self,
         text: str,
@@ -389,6 +431,8 @@ class TextProcessor:
         # Check for speaker tags
         if self.has_speaker_tags(text):
             segments = self.parse_speaker_segments(text)
+            if self.merge_adjacent_segments:
+                segments = self.merge_speaker_segments(segments, self.merge_char_limit)
             
             # Chunk each segment
             processed_segments = []

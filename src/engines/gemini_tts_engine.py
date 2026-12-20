@@ -9,6 +9,7 @@ from .base import EngineCapabilities
 from .openai_tts_engine import OpenAITTSEngine
 from .cloud_audio import apply_wav_effects
 from ..audio_effects import VoiceFXSettings
+from .gemini_quota import GeminiQuotaExhausted, classify_rate_limit, get_budget
 
 logger = logging.getLogger(__name__)
 GEMINI_TTS_MODELS = {
@@ -101,12 +102,18 @@ class GeminiTTSEngine(OpenAITTSEngine):
     name = "gemini_tts"
     capabilities = EngineCapabilities(False, True, None)
 
-    def __init__(self, api_key="", *, engine_name="gemini_tts", **kwargs):
+    def __init__(self, api_key="", *, engine_name="gemini_tts", rpm_limit=0, rpd_limit=0,
+                 quota_state_path=None, **kwargs):
         if not str(api_key or "").strip():
             raise GeminiTTSError("Configure an API key in Settings → Gemini TTS.")
         kwargs.setdefault('default_voice', 'Kore')
         super().__init__(api_key, model_id=GEMINI_TTS_MODELS[engine_name], **kwargs)
         self.name = engine_name
+        # 0 disables a limit. The budget is shared process-wide per key and
+        # model, so parallel workers and concurrent jobs stay under it together.
+        self.rpm_limit = max(0, int(rpm_limit or 0))
+        self.rpd_limit = max(0, int(rpd_limit or 0))
+        self.budget = get_budget(self.api_key, self.model_id, quota_state_path)
 
     @property
     def headers(self):
@@ -141,17 +148,21 @@ class GeminiTTSEngine(OpenAITTSEngine):
                                         "speechConfig": {"voiceConfig": {"voice": voice}}}}
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_id}:generateContent"
         for attempt in range(self.max_retries + 1):
+            # Raises GeminiQuotaExhausted, without sending, once the day's
+            # budget is spent; the job layer pauses until the reset.
+            self.budget.acquire(self.rpm_limit, self.rpd_limit)
             try:
                 response = self._request("POST", url, headers=self.headers, json=payload, timeout=(10, self.timeout), allow_redirects=False)
             except requests.RequestException as exc:
                 raise GeminiTTSError("Gemini TTS connection failed. The request may have been billed; automatic retry was stopped.") from exc
-            if response.status_code == 429 and attempt < self.max_retries:
-                try:
-                    delay = float(response.headers.get("Retry-After", 2 ** attempt))
-                except (ValueError, TypeError):
-                    delay = 2 ** attempt
-                self._sleep(max(0, min(delay, 60)))
-                continue
+            if response.status_code == 429:
+                daily, suggested = classify_rate_limit(response)
+                if daily:
+                    raise self.budget.mark_daily_exhausted(self.rpd_limit)
+                if attempt < self.max_retries:
+                    delay = suggested if suggested is not None else 2 ** attempt
+                    self._sleep(max(0, min(delay, 60)))
+                    continue
             if not 200 <= response.status_code < 300:
                 try:
                     detail = str(response.json().get("error", {}).get("message", ""))
