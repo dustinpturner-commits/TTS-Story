@@ -84,6 +84,8 @@ def _error_payload(response: Any) -> Dict[str, Any]:
 def classify_rate_limit(response: Any) -> Tuple[bool, Optional[float]]:
     """Inspect a 429 and return ``(is_daily_quota, retry_delay_seconds)``.
 
+    See :func:`reported_quota_limit` for the limit Google names, if any.
+
     Google reports the exhausted quota in ``google.rpc.QuotaFailure`` details
     (``quotaId`` / ``quotaMetric``) and a suggested wait in ``RetryInfo``.
     The message text is checked too, because the exact detail format is not
@@ -115,6 +117,30 @@ def classify_rate_limit(response: Any) -> Tuple[bool, Optional[float]]:
         except ValueError:
             delay = None
     return daily, delay
+
+
+def reported_quota_limit(response: Any) -> Optional[int]:
+    """Return the request limit Google reports in a 429 (``quotaValue``), if any."""
+    error = _error_payload(response)
+    values = []
+    for detail in error.get("details") or []:
+        if not isinstance(detail, dict):
+            continue
+        for violation in detail.get("violations") or []:
+            if isinstance(violation, dict):
+                try:
+                    value = int(str(violation.get("quotaValue") or "").strip())
+                except ValueError:
+                    continue
+                if value > 0:
+                    values.append(value)
+    return min(values) if values else None
+
+
+def effective_limit(configured: int, learned: Optional[int]) -> int:
+    """The stricter of a configured limit (0 = none) and one learned from Google."""
+    options = [value for value in (int(configured or 0), int(learned or 0)) if value > 0]
+    return min(options) if options else 0
 
 
 def _key_id(api_key: str, model: str) -> str:
@@ -186,6 +212,21 @@ class GeminiRequestBudget:
             self._store.save()
         return GeminiQuotaExhausted(self._daily_message(rpd_limit, from_google=True), until)
 
+    def learn_limit(self, kind: str, value: Optional[int]) -> None:
+        """Remember a per-minute or per-day limit Google reported for this budget."""
+        if kind not in {"rpm", "rpd"} or not value or value <= 0:
+            return
+        with self._lock:
+            record = self._store.record(self.budget_id, self._now())
+            if record.get(f"learned_{kind}") != int(value):
+                record[f"learned_{kind}"] = int(value)
+                self._store.save()
+
+    def learned_limits(self) -> Dict[str, Optional[int]]:
+        with self._lock:
+            record = self._store.record(self.budget_id, self._now())
+            return {"rpm": record.get("learned_rpm"), "rpd": record.get("learned_rpd")}
+
     def usage(self) -> Dict[str, Any]:
         with self._lock:
             return dict(self._store.record(self.budget_id, self._now()))
@@ -219,18 +260,25 @@ class GeminiBudgetStore:
         if isinstance(data, dict):
             for key, value in data.items():
                 if isinstance(value, dict) and isinstance(value.get("count"), int):
-                    self._records[str(key)] = {
+                    record = {
                         "day": str(value.get("day") or ""),
                         "count": max(0, int(value["count"])),
                         "exhausted_until": value.get("exhausted_until") or None,
                     }
+                    for learned in ("learned_rpm", "learned_rpd"):
+                        if isinstance(value.get(learned), int) and value[learned] > 0:
+                            record[learned] = value[learned]
+                    self._records[str(key)] = record
 
     def record(self, budget_id: str, now: datetime) -> Dict[str, Any]:
         with self._lock:
             today = quota_day(now)
             record = self._records.setdefault(budget_id, {"day": today, "count": 0, "exhausted_until": None})
             if record["day"] != today:
+                # Learned limits are relearned daily so a tier upgrade is noticed.
                 record.update(day=today, count=0)
+                record.pop("learned_rpm", None)
+                record.pop("learned_rpd", None)
             return record
 
     def save(self) -> None:

@@ -442,3 +442,64 @@ def test_cache_setting_reaches_engine(monkeypatch, tmp_path):
     config = {**app_module.DEFAULT_CONFIG, 'gemini_tts_api_key': 'k', 'gemini_tts_audio_cache_mb': 64}
     assert app_module._create_engine('gemini_tts', config).audio_cache.max_bytes == 64 * 1024 * 1024
     assert app_module._create_engine('gemini_tts', {**config, 'gemini_tts_audio_cache_mb': 0}).audio_cache is None
+
+
+def test_presets_cover_every_tier():
+    from src.gemini_tts_profiles import TIER_LIMITS, optimized_settings
+    free, tier1, tier2 = (optimized_settings(t) for t in ('free', 'tier1', 'tier2'))
+    assert (free['gemini_tts_rpm_limit'], free['gemini_tts_rpd_limit'], free['gemini_tts_max_parallel']) == (3, 10, 1)
+    assert (tier1['gemini_tts_rpm_limit'], tier1['gemini_tts_rpd_limit'], tier1['gemini_tts_max_parallel']) == (9, 100, 2)
+    assert (tier2['gemini_tts_rpm_limit'], tier2['gemini_tts_rpd_limit']) == (0, 0)
+    for preset in (free, tier1, tier2):
+        assert preset['gemini_tts_merge_passages'] and preset['gemini_tts_auto_limits']
+        assert preset['gemini_tts_audio_cache_mb'] > 0 and preset['llm_gemini_chunk_size'] == 1500
+    import app as app_module
+    assert set(tier1) <= set(app_module.DEFAULT_CONFIG)
+    with pytest.raises(ValueError):
+        optimized_settings('tier9')
+
+
+def test_optimize_endpoint_saves_preset(monkeypatch, tmp_path):
+    import app as app_module
+    monkeypatch.setattr(app_module, 'CONFIG_FILE', str(tmp_path / 'config.json'))
+    client = app_module.app.test_client()
+    bad = client.post('/api/gemini-tts/optimize', json={'tier': 'gold'})
+    assert bad.status_code == 400
+    response = client.post('/api/gemini-tts/optimize', json={'tier': 'tier1'})
+    data = response.get_json()
+    assert response.status_code == 200 and data['success']
+    saved = app_module.load_config()
+    assert saved['gemini_tts_rpd_limit'] == 100 and saved['gemini_tts_merge_passages'] is True
+    assert saved['llm_gemini_chunk_size'] == 1500
+    assert any('Rate limit' in note for note in data['notes'])
+
+
+def test_learns_smaller_limits_from_google(tmp_path):
+    body = quota_429('GenerateRequestsPerDayPerProjectPerModel-FreeTier').json()
+    body['error']['details'][0]['violations'][0]['quotaValue'] = '10'
+    daily = SimpleNamespace(status_code=429, headers={}, json=lambda: body)
+    request = Mock(side_effect=[daily])
+    e = engine(request, tmp_path, rpd_limit=100, auto_limits=True)
+    with pytest.raises(GeminiQuotaExhausted):
+        e.generate_audio('Hello')
+    assert e._limits() == (0, 10)
+    plain = engine(Mock(), rpd_limit=100)
+    assert plain._limits() == (0, 100)
+
+
+def test_learned_limits_expire_with_the_day():
+    fake = FakeTime(datetime(2026, 12, 20, 12, tzinfo=timezone.utc))
+    b = budget(fake)
+    b.learn_limit('rpm', 3)
+    assert b.learned_limits() == {'rpm': 3, 'rpd': None}
+    fake.now += timedelta(days=1)
+    assert b.learned_limits() == {'rpm': None, 'rpd': None}
+
+
+def test_effective_limit_takes_the_stricter():
+    from src.engines.gemini_quota import effective_limit, reported_quota_limit
+    assert effective_limit(0, None) == 0
+    assert effective_limit(9, None) == 9
+    assert effective_limit(0, 3) == 3
+    assert effective_limit(9, 3) == 3
+    assert reported_quota_limit(SimpleNamespace(json=lambda: {})) is None

@@ -7,7 +7,7 @@ window.ensureGeminiVoiceOption = (select, id) => {
     }
 };
 const geminiTtsDefaults = {api_key: '', default_voice: 'Kore', instructions: '', timeout: 180, max_parallel: 1, chunk_size: 1000,
-    merge_passages: false, rpm_limit: 0, rpd_limit: 0, audio_cache_mb: 0};
+    merge_passages: false, rpm_limit: 0, rpd_limit: 0, audio_cache_mb: 0, auto_limits: false};
 const geminiTtsInput = key => document.getElementById('gemini-tts-' + key.replaceAll('_', '-'));
 function renderGeminiSettingsVoices(voices) {
     const select = geminiTtsInput('default_voice');
@@ -93,6 +93,30 @@ document.addEventListener('DOMContentLoaded', () => {
         geminiSettingsKeyEdited = true;
         renderGeminiSettingsVoices(window.geminiTtsVoices.filter(v => !v.designed));
         document.getElementById('gemini-tts-status').textContent = '';
+    });
+    document.getElementById('gemini-tts-optimize')?.addEventListener('click', async event => {
+        const button = event.currentTarget;
+        const status = document.getElementById('gemini-tts-optimize-status');
+        const tier = document.getElementById('gemini-tts-optimize-tier')?.value || 'tier1';
+        button.disabled = true;
+        status.textContent = 'Applying…';
+        try {
+            const response = await fetch('/api/gemini-tts/optimize', {method: 'POST',
+                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({tier})});
+            const data = await response.json();
+            if (!data.success) { status.textContent = data.error || 'Could not apply the settings.'; return; }
+            // Reflect the saved values so a later "Save" does not overwrite them.
+            const geminiValues = Object.fromEntries(Object.entries(data.applied).filter(([key]) => key.startsWith('gemini_tts_')));
+            for (const [key, value] of Object.entries(geminiValues)) {
+                const input = geminiTtsInput(key.replace('gemini_tts_', ''));
+                if (!input) continue;
+                if (input.type === 'checkbox') input.checked = Boolean(value); else input.value = value;
+            }
+            const tagging = document.getElementById('llm-gemini-chunk-size');
+            if (tagging && data.applied.llm_gemini_chunk_size) tagging.value = data.applied.llm_gemini_chunk_size;
+            status.textContent = [`Saved: optimized for ${data.label}.`, ...(data.notes || [])].join(' ');
+        } catch { status.textContent = 'Could not reach TTS-Story. Check that the backend is running.'; }
+        finally { button.disabled = false; }
     });
     document.getElementById('gemini-tts-test')?.addEventListener('click', async event => {
         const button = event.currentTarget;

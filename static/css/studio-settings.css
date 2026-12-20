@@ -1076,3 +1076,24 @@
         animation: none;
     }
 }
+
+/* Gemini TTS one-click optimizer */
+.gemini-optimize {
+    margin-bottom: 12px;
+}
+
+.gemini-optimize-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+.gemini-optimize-row select {
+    flex: 1 1 200px;
+    max-width: 280px;
+}
+
+#gemini-tts-optimize-status:empty {
+    display: none;
+}

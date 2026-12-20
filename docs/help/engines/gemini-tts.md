@@ -44,6 +44,27 @@ In Library → Review chunks, inspect the engine, voice, spoken text and Voice d
 
 Google limits Gemini TTS by requests per minute (RPM) and requests per day (RPD) for each project and model, and new paid projects can have very small TTS allowances. Your project's actual numbers are on the **Rate limit** page in Google AI Studio. Each request counts once, whatever its length, so a book tagged into many short passages can use up a daily allowance after only a chapter or two.
 
+### One click: Optimize for my Google usage tier
+
+Pick your tier (Free, Tier 1 or Tier 2 or higher; AI Studio → Rate limit shows it) and click **Optimize & save**. It saves these settings at once:
+
+| Setting | Free | Tier 1 | Tier 2+ |
+|---|---|---|---|
+| Merge consecutive passages | On | On | On |
+| Target chunk size | 1,400 characters | 1,400 | 1,400 |
+| Requests per minute | 3 | 9 | No limit |
+| Requests per day | 10 | 100 | No limit |
+| Learn limits from Google | On | On | On |
+| Parallel requests | 1 | 2 | 4 |
+| Reuse earlier takes | 2,048 MB | 2,048 MB | 2,048 MB |
+| LLM tagging chunk size | 1,500 words | 1,500 words | 1,500 words |
+
+The limits are Google's published numbers for the 3.8 TTS models as of December 2026. If your project shows different numbers, adjust them or rely on **Learn limits from Google**. The tagging chunk size matters because the tagging instructions are sent again with every chunk: larger chunks send them less often. The settings apply to jobs created afterwards. You can still change any of them by hand.
+
+On the free tier, Google may use what you send to improve its products, and people may review it.
+
+### The individual settings
+
 Under **Settings → Engines → Gemini TTS → Quota & request budget**:
 
 - **Merge consecutive passages by the same speaker** joins neighbouring passages that share a speaker and direction, up to **Target chunk size**, so each request carries more text. Passages with different directions, other speakers and pause markers are never joined. The setting is saved with each job, so it applies to jobs created after you change it.
@@ -51,6 +72,8 @@ Under **Settings → Engines → Gemini TTS → Quota & request budget**:
 - **Requests per day** stops sending once the day's count is reached. Counts are kept per key and model, survive restarts, and reset at midnight Pacific time.
 
 When the daily limit is reached, or Google reports that the daily quota is used up, the job pauses instead of failing. Finished chunks are kept, the queue shows when it will resume, and it resumes automatically after the reset while TTS-Story is running (including after a restart). **Resume** tries earlier, but the job pauses again without sending anything while that key and model are still marked as used up for the day. **Cancel** stops it. A per-minute rate limit from Google is still retried after the delay it suggests.
+
+**Learn limits from Google** uses a smaller quota that Google reports in a rate-limit response for the rest of that day, so a wrong or outdated setting costs at most one refused request.
 
 Leave both limits at 0 to keep the previous behaviour, where only Google's responses pace requests.
 

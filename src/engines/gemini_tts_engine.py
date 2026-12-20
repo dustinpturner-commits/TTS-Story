@@ -9,7 +9,8 @@ from .base import EngineCapabilities
 from .openai_tts_engine import OpenAITTSEngine
 from .cloud_audio import apply_wav_effects
 from ..audio_effects import VoiceFXSettings
-from .gemini_quota import GeminiQuotaExhausted, classify_rate_limit, get_budget
+from .gemini_quota import (GeminiQuotaExhausted, classify_rate_limit, effective_limit, get_budget,
+                           reported_quota_limit)
 from .audio_cache import cache_key, get_cache
 
 logger = logging.getLogger(__name__)
@@ -107,7 +108,8 @@ class GeminiTTSEngine(OpenAITTSEngine):
     RETRYABLE_STATUS = frozenset({408, 500, 502, 503, 504})
 
     def __init__(self, api_key="", *, engine_name="gemini_tts", rpm_limit=0, rpd_limit=0,
-                 quota_state_path=None, audio_cache_dir=None, audio_cache_max_mb=0, **kwargs):
+                 quota_state_path=None, audio_cache_dir=None, audio_cache_max_mb=0,
+                 auto_limits=False, **kwargs):
         if not str(api_key or "").strip():
             raise GeminiTTSError("Configure an API key in Settings → Gemini TTS.")
         kwargs.setdefault('default_voice', 'Kore')
@@ -118,6 +120,8 @@ class GeminiTTSEngine(OpenAITTSEngine):
         self.rpm_limit = max(0, int(rpm_limit or 0))
         self.rpd_limit = max(0, int(rpd_limit or 0))
         self.budget = get_budget(self.api_key, self.model_id, quota_state_path)
+        # Learn limits from Google's 429 responses and never exceed them.
+        self.auto_limits = bool(auto_limits)
         max_mb = max(0, int(audio_cache_max_mb or 0))
         self.audio_cache = get_cache(audio_cache_dir, max_mb * 1024 * 1024) if audio_cache_dir and max_mb else None
 
@@ -177,6 +181,14 @@ class GeminiTTSEngine(OpenAITTSEngine):
                              tone=original.tone if original else "neutral", speed=speed)
         return apply_wav_effects(wav, None if fx.is_identity() else fx)
 
+    def _limits(self):
+        """Configured limits, tightened by any limits Google has reported."""
+        if not self.auto_limits:
+            return self.rpm_limit, self.rpd_limit
+        learned = self.budget.learned_limits()
+        return (effective_limit(self.rpm_limit, learned["rpm"]),
+                effective_limit(self.rpd_limit, learned["rpd"]))
+
     def _request_audio(self, payload, voice, sink):
         """Send one request (with retries) and return mono PCM WAV before effects."""
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_id}:generateContent"
@@ -184,7 +196,8 @@ class GeminiTTSEngine(OpenAITTSEngine):
         for attempt in range(self.max_retries + 1):
             # Raises GeminiQuotaExhausted, without sending, once the day's
             # budget is spent; the job layer pauses until the reset.
-            self.budget.acquire(self.rpm_limit, self.rpd_limit)
+            rpm_limit, rpd_limit = self._limits()
+            self.budget.acquire(rpm_limit, rpd_limit)
             sink["requests"] += 1
             try:
                 response = self._request("POST", url, headers=self.headers, json=payload, timeout=(10, self.timeout), allow_redirects=False)
@@ -192,8 +205,10 @@ class GeminiTTSEngine(OpenAITTSEngine):
                 raise GeminiTTSError("Gemini TTS connection failed. The request may have been billed; automatic retry was stopped.") from exc
             if response.status_code == 429:
                 daily, suggested = classify_rate_limit(response)
+                if self.auto_limits:
+                    self.budget.learn_limit("rpd" if daily else "rpm", reported_quota_limit(response))
                 if daily:
-                    raise self.budget.mark_daily_exhausted(self.rpd_limit)
+                    raise self.budget.mark_daily_exhausted(self._limits()[1])
                 if attempt < self.max_retries:
                     delay = suggested if suggested is not None else 2 ** attempt
                     self._sleep(max(0, min(delay, 60)))

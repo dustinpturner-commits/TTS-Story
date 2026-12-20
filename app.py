@@ -169,6 +169,7 @@ from src.engines.breeze_api_engine import BreezeAPIEngine, BreezeAPIError
 from src.engines.gemini_tts_engine import GeminiTTSEngine, GEMINI_TTS_MODELS, GEMINI_TTS_VOICES
 from src.engines.gemini_tts_engine import GeminiVoiceLibrary, is_gemini_voice
 from src.engines.gemini_quota import GeminiQuotaExhausted
+from src.gemini_tts_profiles import TIER_LABELS, optimization_notes, optimized_settings
 from src.breeze_productions import BreezeProductions, ProductionError
 from src.localai_tts_client import LocalAITTSDiscoveryError, discover_localai_tts_catalog
 from src.localai_voice_profiles import (
@@ -396,6 +397,8 @@ DEFAULT_CONFIG = {
     "gemini_tts_rpd_limit": 0,
     # Reuse identical earlier takes instead of paying again (MB on disk, 0 = off).
     "gemini_tts_audio_cache_mb": 0,
+    # Tighten the limits above to any smaller quota Google reports in a 429.
+    "gemini_tts_auto_limits": False,
     "breeze_api_model": "breeze-tts-2",
     "breeze_api_default_voice": "",
     "breeze_api_instructions": "",
@@ -3119,7 +3122,8 @@ def _create_engine(engine_name: str, config: Dict) -> TtsEngineBase:
             rpd_limit=_coerce_int(config.get('gemini_tts_rpd_limit'), minimum=0, maximum=10000000, fallback=0),
             quota_state_path=GEMINI_TTS_QUOTA_FILE,
             audio_cache_dir=GEMINI_TTS_AUDIO_CACHE_DIR,
-            audio_cache_max_mb=_coerce_int(config.get('gemini_tts_audio_cache_mb'), minimum=0, maximum=1000000, fallback=0))
+            audio_cache_max_mb=_coerce_int(config.get('gemini_tts_audio_cache_mb'), minimum=0, maximum=1000000, fallback=0),
+            auto_limits=_coerce_bool(config.get('gemini_tts_auto_limits', False)))
     if engine_name == "breeze_api":
         return BreezeAPIEngine(
             config.get("breeze_api_key", ""), model_id=config.get("breeze_api_model") or "breeze-tts-2",
@@ -7732,6 +7736,22 @@ def gemini_tts_delete_voice(voice_id):
         return jsonify(success=False, error=str(exc)), 400
     except Exception as exc:
         return jsonify(success=False, error=str(exc)), 502
+
+
+@app.route('/api/gemini-tts/optimize', methods=['POST'])
+@_serialized_config_settings
+def gemini_tts_optimize():
+    """Apply the one-click settings for a Google usage tier and save them."""
+    tier = str((request.get_json(silent=True) or {}).get('tier') or '').strip()
+    if tier not in TIER_LABELS:
+        return jsonify(success=False, error='Choose Free tier, Tier 1 or Tier 2 or higher.'), 400
+    config = load_config()
+    if api_access.access_mode(config) == api_access.KEY_REQUIRED and not _network_api_settings_admin(config):
+        return jsonify(success=False, error="Changing settings requires access from the host or a separate remote administrator token."), 403
+    applied = optimized_settings(tier)
+    config.update(applied)
+    save_config(config)
+    return jsonify(success=True, tier=tier, label=TIER_LABELS[tier], applied=applied, notes=optimization_notes(tier))
 
 
 @app.route('/api/gemini-tts/test', methods=['POST'])
