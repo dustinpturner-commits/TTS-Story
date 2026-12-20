@@ -1207,10 +1207,13 @@ function queueUsageLabel(usage) {
     return parts.join(' · ');
 }
 
-function queueQuotaResumeLabel(value) {
+function queueQuotaResumeLabel(value, reason, attempt) {
+    const what = reason === 'error'
+        ? `Provider error, retry ${Number(attempt || 1)}`
+        : 'Waiting for the provider quota';
     const when = new Date(value);
-    if (Number.isNaN(when.getTime())) return 'Waiting for the provider quota to reset';
-    return `Waiting for the provider quota · resumes ${when.toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}`;
+    if (Number.isNaN(when.getTime())) return what;
+    return `${what} · resumes ${when.toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}`;
 }
 
 function renderQueueRowCells(job) {
@@ -1231,7 +1234,7 @@ function renderQueueRowCells(job) {
                 <span class="queue-job-title" title="${queueEscapeHtml(fullTitle)}"><span class="queue-job-name">${queueEscapeHtml(title.main)}</span>${title.sub ? `<span class="queue-job-sub"> · ${queueEscapeHtml(title.sub)}</span>` : ''}</span>
                 <span class="queue-job-id" title="Job ID ${queueEscapeHtml(jobId)}">${queueEscapeHtml(jobId.substring(0, 8))}</span>
                 ${status === 'failed' && error ? `<span class="queue-job-error" title="${queueEscapeHtml(error)}">${queueEscapeHtml(error.split(/\r?\n/)[0])}</span>` : ''}
-                ${status === 'paused' && job.quota_resume_at ? `<span class="queue-job-note" title="${queueEscapeHtml(error)}">${queueEscapeHtml(queueQuotaResumeLabel(job.quota_resume_at))}</span>` : ''}
+                ${status === 'paused' && job.quota_resume_at ? `<span class="queue-job-note" title="${queueEscapeHtml(error)}">${queueEscapeHtml(queueQuotaResumeLabel(job.quota_resume_at, job.auto_pause_reason, job.error_pause_count))}</span>` : ''}
                 ${queueUsageLabel(job.tts_usage) ? `<span class="queue-job-note">${queueEscapeHtml(queueUsageLabel(job.tts_usage))}</span>` : ''}
             </div>`,
         progress: renderJobProgress(job),

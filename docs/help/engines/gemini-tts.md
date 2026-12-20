@@ -79,7 +79,7 @@ Leave both limits at 0 and **Learn limits from Google** off to keep the previous
 
 **Reuse earlier takes** keeps generated Gemini audio on this computer, up to the size you set, and reuses a take when the same text is rendered again with the same model, voice and direction. Re-running a chapter, or re-tagging part of it, then sends requests only for passages that changed. Speed and pitch are applied after the cache, so changing them still reuses the take. **Regenerate** in review always asks Google for a new take and stores that one instead. Audio takes about 3 MB per minute; the oldest unused takes are removed first. Set 0 to turn it off.
 
-In quota-aware mode, Google server errors that are usually temporary (500, 502, 503, 504 and request timeouts) are retried with a short wait before the chunk fails.
+In quota-aware mode, Google server errors that are usually temporary (500, 502, 503, 504 and request timeouts) are retried with a short wait. If they keep failing, or the connection fails, or Google keeps refusing with per-minute rate limits, the job pauses instead of failing and retries automatically after 5 minutes, then 15 minutes, 30 minutes, 1 hour and 2 hours (repeating every 2 hours). Any finished chunk resets the sequence. Errors that waiting won't fix, such as an invalid key or a rejected request, still fail the job. A connection failure may already have been billed, so its chunk can be paid for twice.
 
 The queue shows each job's provider requests, tokens reported by Google and chunks reused from the cache.
 

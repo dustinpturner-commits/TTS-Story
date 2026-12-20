@@ -167,7 +167,7 @@ from src.engines.openai_realtime import REALTIME_MODEL
 from src.engines.localai_tts_engine import DEFAULT_LOCALAI_TTS_BASE_URL, LocalAITTSEngine
 from src.engines.breeze_api_engine import BreezeAPIEngine, BreezeAPIError
 from src.engines.gemini_tts_engine import GeminiTTSEngine, GEMINI_TTS_MODELS, GEMINI_TTS_VOICES
-from src.engines.gemini_tts_engine import GeminiVoiceLibrary, is_gemini_voice
+from src.engines.gemini_tts_engine import GeminiTemporaryError, GeminiVoiceLibrary, is_gemini_voice
 from src.engines.gemini_quota import GeminiQuotaExhausted
 from src.gemini_tts_profiles import TIER_LABELS, optimization_notes, optimized_settings
 from src.breeze_productions import BreezeProductions, ProductionError
@@ -2399,7 +2399,7 @@ def _serialize_job_payload(job_entry: Dict[str, Any]) -> Dict[str, Any]:
     payload = dict(job_entry.get("job_payload") or {})
     if not isinstance(payload, dict):
         payload = {}
-    for key in ("timing_metrics", "started_at", "completed_at", "job_type", "quota_resume_at", "tts_usage"):
+    for key in ("timing_metrics", "started_at", "completed_at", "job_type", "quota_resume_at", "tts_usage", "auto_pause_reason", "error_pause_count", "error_pause_at_chunk"):
         value = job_entry.get(key)
         if value is not None:
             payload[key] = value
@@ -2567,7 +2567,7 @@ def _load_jobs_from_db() -> Dict[str, Dict[str, Any]]:
             "regen_tasks": {},
         }
         _extra = loaded[job_id]["job_payload"]
-        for key in ("timing_metrics", "started_at", "completed_at", "word_replacements", "job_type", "quota_resume_at", "tts_usage"):
+        for key in ("timing_metrics", "started_at", "completed_at", "word_replacements", "job_type", "quota_resume_at", "tts_usage", "auto_pause_reason", "error_pause_count", "error_pause_at_chunk"):
             if key in _extra:
                 loaded[job_id][key] = _extra[key]
     return loaded
@@ -5174,6 +5174,21 @@ def _run_queued_job(job_data: Dict[str, Any], *, cloud_slot: bool = False) -> No
 
 
 QUOTA_RESUME_CHECK_SECONDS = 30.0
+# Pause lengths after consecutive temporary provider errors with no progress
+# in between; the last step repeats. Progress resets the sequence.
+ERROR_PAUSE_SCHEDULE_SECONDS = (300, 900, 1800, 3600, 7200)
+
+
+def _next_error_pause(job_entry: Dict[str, Any], processed_chunks: int) -> tuple[int, int]:
+    """Return (step, seconds) for an error pause and record it on the job."""
+    previous_step = int(job_entry.get("error_pause_count") or 0)
+    if processed_chunks > int(job_entry.get("error_pause_at_chunk") or -1):
+        previous_step = 0  # Made progress since the last error: start over.
+    seconds = ERROR_PAUSE_SCHEDULE_SECONDS[min(previous_step, len(ERROR_PAUSE_SCHEDULE_SECONDS) - 1)]
+    job_entry["error_pause_count"] = previous_step + 1
+    job_entry["error_pause_at_chunk"] = processed_chunks
+    return previous_step + 1, seconds
+
 _TTS_USAGE_FIELDS = ("requests", "input_tokens", "output_tokens", "thinking_tokens")
 
 
@@ -6770,16 +6785,26 @@ def _process_audio_job(job_data):
         _persist_job_state(job_id, force=True)
         _persist_chunks_metadata(job_id, job_dir)
         return
-    except GeminiQuotaExhausted as exc:
-        # Not a failure: the provider's daily allowance is spent. Keep every
-        # finished chunk, pause, and let the dispatcher resume after the reset.
-        resume_at = exc.resume_at.isoformat()
-        logger.info("Job %s paused for Gemini quota until %s", job_id, resume_at)
+    except (GeminiQuotaExhausted, GeminiTemporaryError) as exc:
+        # Not a failure: the provider's daily allowance is spent, or it is
+        # temporarily failing. Keep every finished chunk, pause, and let the
+        # dispatcher resume later (after the reset, or after a growing wait).
+        if isinstance(exc, GeminiQuotaExhausted):
+            reason = 'quota'
+            resume_at = exc.resume_at.isoformat()
+        else:
+            reason = 'error'
+            with queue_lock:
+                step, wait_seconds = _next_error_pause(jobs.get(job_id) or {}, processed_chunks)
+            resume_at = (datetime.now(timezone.utc) + timedelta(seconds=wait_seconds)).isoformat()
+            logger.warning("Job %s: temporary provider error (pause %d, %ds): %s", job_id, step, wait_seconds, exc)
+        logger.info("Job %s paused (%s) until %s", job_id, reason, resume_at)
         if job_log:
-            job_log.info("JOB PAUSED FOR QUOTA at chunk %d / %d until %s", processed_chunks, total_chunks, resume_at)
+            job_log.info("JOB PAUSED (%s) at chunk %d / %d until %s: %s", reason, processed_chunks, total_chunks, resume_at, exc)
         with queue_lock:
             job_entry = jobs.get(job_id)
             if job_entry:
+                job_entry['auto_pause_reason'] = reason
                 job_entry['status'] = 'paused'
                 job_entry['paused_at'] = datetime.now().isoformat()
                 job_entry['quota_resume_at'] = resume_at
@@ -14361,6 +14386,8 @@ def get_queue():
                         "last_completed_chunk_index": job_info.get("last_completed_chunk_index"),
                         "interrupted_at": job_info.get("interrupted_at"),
                         "quota_resume_at": job_info.get("quota_resume_at"),
+                        "auto_pause_reason": job_info.get("auto_pause_reason"),
+                        "error_pause_count": job_info.get("error_pause_count"),
                         "tts_usage": job_info.get("tts_usage"),
                         "full_story_requested": job_info.get("full_story_requested", False),
                         "review_mode": job_info.get("review_mode", False),

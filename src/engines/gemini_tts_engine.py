@@ -31,6 +31,14 @@ class GeminiTTSError(RuntimeError):
     pass
 
 
+class GeminiTemporaryError(GeminiTTSError):
+    """A failure likely to clear by itself (overload, rate limit, network).
+
+    Raised only in quota-aware mode, after the engine's own retries; the job
+    layer pauses and retries later instead of failing the job.
+    """
+
+
 def is_gemini_voice(value):
     return value in GEMINI_TTS_VOICES or bool(re.fullmatch(r'voice_[A-Za-z0-9_-]+', str(value or '')))
 
@@ -212,7 +220,8 @@ class GeminiTTSEngine(OpenAITTSEngine):
             try:
                 response = self._request("POST", url, headers=self.headers, json=payload, timeout=(10, self.timeout), allow_redirects=False)
             except requests.RequestException as exc:
-                raise GeminiTTSError("Gemini TTS connection failed. The request may have been billed; automatic retry was stopped.") from exc
+                error = GeminiTemporaryError if self.quota_aware else GeminiTTSError
+                raise error("Gemini TTS connection failed. The request may have been billed; automatic retry was stopped.") from exc
             status = response.status_code
             if status == 429:
                 if self.quota_aware:
@@ -241,7 +250,9 @@ class GeminiTTSEngine(OpenAITTSEngine):
                     detail = str(response.json().get("error", {}).get("message", ""))
                 except (ValueError, AttributeError):
                     detail = ""
-                raise GeminiTTSError(f"Gemini TTS HTTP {status}: {detail.replace(self.api_key, '[redacted]')[:300]}")
+                temporary = self.quota_aware and (status == 429 or status in self.RETRYABLE_STATUS)
+                error = GeminiTemporaryError if temporary else GeminiTTSError
+                raise error(f"Gemini TTS HTTP {status}: {detail.replace(self.api_key, '[redacted]')[:300]}")
             break
         try:
             data = response.json()

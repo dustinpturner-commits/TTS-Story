@@ -560,3 +560,95 @@ def test_optimize_endpoint_respects_admin_check(monkeypatch, tmp_path):
     response = app_module.app.test_client().post('/api/gemini-tts/optimize', json={'tier': 'tier1'})
     assert response.status_code == 403
     assert app_module.load_config()['gemini_tts_rpd_limit'] == 0
+
+
+def test_temporary_errors_only_in_quota_aware_mode():
+    from src.engines.gemini_tts_engine import GeminiTemporaryError, GeminiTTSError
+    server = SimpleNamespace(status_code=503, headers={}, json=lambda: {'error': {'message': 'overloaded'}})
+    with pytest.raises(GeminiTemporaryError):
+        engine(Mock(side_effect=[server, server]), max_retries=1, auto_limits=True).generate_audio('x')
+    with pytest.raises(GeminiTTSError) as info:
+        engine(Mock(side_effect=[server]), max_retries=1).generate_audio('x')
+    assert not isinstance(info.value, GeminiTemporaryError)
+    bad = SimpleNamespace(status_code=400, headers={}, json=lambda: {'error': {'message': 'bad'}})
+    with pytest.raises(GeminiTTSError) as info:
+        engine(Mock(side_effect=[bad]), auto_limits=True).generate_audio('x')
+    assert not isinstance(info.value, GeminiTemporaryError)
+    import requests as http
+    with pytest.raises(GeminiTemporaryError):
+        engine(Mock(side_effect=http.ConnectionError('down')), auto_limits=True).generate_audio('x')
+
+
+def test_error_pause_schedule_escalates_and_resets_on_progress():
+    import app as app_module
+    entry = {}
+    steps = [app_module._next_error_pause(entry, 3)[1] for _ in range(7)]
+    assert steps == [300, 900, 1800, 3600, 7200, 7200, 7200]
+    assert app_module._next_error_pause(entry, 4) == (1, 300)  # progress since last error
+    assert app_module._next_error_pause(entry, 4) == (2, 900)
+
+
+def test_job_pauses_on_temporary_error_and_auto_resumes(monkeypatch, tmp_path):
+    import queue as queue_module
+    from pathlib import Path
+    import app as app_module
+    from src.engines.gemini_tts_engine import GeminiTemporaryError
+
+    job_id = 'error-pause'
+    rendered = []
+
+    class Engine:
+        sample_rate = 24000
+        device = 'test'
+        fail = True
+
+        def generate_batch(self, segments, voice_config, output_dir, speed=1, progress_cb=None, chunk_cb=None):
+            files, order = [], 0
+            for si, segment in enumerate(segments):
+                for ci, text in enumerate(segment['chunks']):
+                    if len(rendered) == 1 and self.fail:
+                        raise GeminiTemporaryError('Gemini TTS HTTP 503: overloaded')
+                    path = Path(output_dir) / f'chunk_{order:06d}.wav'
+                    path.write_bytes(text.encode())
+                    rendered.append(text)
+                    progress_cb()
+                    chunk_cb(ci, {'segment_index': si, 'chunk_index': ci, 'order_index': order}, str(path))
+                    files.append(str(path))
+                    order += 1
+            return files
+
+    engine_instance = Engine()
+    monkeypatch.setattr(app_module, 'OUTPUT_DIR', tmp_path)
+    monkeypatch.setattr(app_module, 'jobs', {})
+    monkeypatch.setattr(app_module, 'pause_flags', {})
+    monkeypatch.setattr(app_module, 'cancel_flags', {})
+    monkeypatch.setattr(app_module, 'cancel_events', {})
+    monkeypatch.setattr(app_module, 'job_queue', queue_module.Queue())
+    monkeypatch.setattr(app_module, '_persist_job_state', lambda *a, **k: None)
+    monkeypatch.setattr(app_module, '_create_text_processor_for_engine', lambda *a: SimpleNamespace(
+        process_text=lambda text: [{'speaker': 'narrator', 'chunks': text.split('|')}]))
+    monkeypatch.setattr(app_module, 'split_text_into_book_sections', lambda *a: {'sections': [{'title': 'Chapter 1', 'content': 'a|b|c'}]})
+    monkeypatch.setattr(app_module, 'get_tts_engine', lambda *a, **k: engine_instance)
+    monkeypatch.setattr(app_module, '_merge_review_job', lambda _id, entry, manifest: entry.update(status='completed'))
+    config = {**app_module.DEFAULT_CONFIG, 'tts_engine': 'breeze_tts_2'}
+    data = {'job_id': job_id, 'text': 'test', 'config': config, 'voice_assignments': {},
+            'total_chunks': 3, 'review_mode': True, 'split_by_chapter': True, 'generate_full_story': True}
+    entry = {'status': 'processing', 'total_chunks': 3, 'config_snapshot': config}
+    app_module.jobs[job_id] = entry
+
+    before = datetime.now(timezone.utc)
+    app_module._process_audio_job(data)
+    assert entry['status'] == 'paused' and entry['auto_pause_reason'] == 'error'
+    assert entry['resume_from_chunk_index'] == 1 and entry['error_pause_count'] == 1
+    wait = datetime.fromisoformat(entry['quota_resume_at']) - before
+    assert timedelta(minutes=4, seconds=50) < wait < timedelta(minutes=5, seconds=10)
+    assert app_module._serialize_job_payload(entry)['error_pause_count'] == 1
+
+    monkeypatch.setattr(app_module, '_build_job_data_from_entry',
+                        lambda jid, e: {**data, 'resume_from_chunk_index': e['resume_from_chunk_index']})
+    assert app_module._resume_quota_paused_jobs(before + timedelta(minutes=6)) == [job_id]
+    requeued = app_module.job_queue.get_nowait()
+    engine_instance.fail = False
+    entry['status'] = 'processing'
+    app_module._process_audio_job(requeued)
+    assert rendered == ['a', 'b', 'c'] and entry['status'] == 'completed'
