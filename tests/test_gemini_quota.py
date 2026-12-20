@@ -149,11 +149,11 @@ def engine(request, tmp_path=None, **kw):
 
 def test_daily_429_raises_quota_and_blocks_later_requests(tmp_path):
     request = Mock(side_effect=[quota_429('GenerateRequestsPerDayPerProjectPerModel'), ok()])
-    first = engine(request, tmp_path)
+    first = engine(request, tmp_path, auto_limits=True)
     with pytest.raises(GeminiQuotaExhausted):
         first.generate_audio('Hello')
     assert request.call_count == 1  # no retry loop against a spent daily quota
-    second = engine(request, tmp_path)  # another job, same key and model
+    second = engine(request, tmp_path, auto_limits=True)  # another job, same key and model
     with pytest.raises(GeminiQuotaExhausted):
         second.generate_audio('Hello')
     assert request.call_count == 1
@@ -162,7 +162,7 @@ def test_daily_429_raises_quota_and_blocks_later_requests(tmp_path):
 
 def test_per_minute_429_retries_after_google_suggested_delay():
     request = Mock(side_effect=[quota_429('GenerateRequestsPerMinutePerProjectPerModel', '7s'), ok()])
-    e = engine(request)
+    e = engine(request, auto_limits=True)
     assert e.generate_audio('Hello')[:4] == b'RIFF'
     e._sleep.assert_called_once_with(7.0)
 
@@ -331,7 +331,7 @@ def ok_with_usage(prompt=12, out=600):
 def test_server_errors_are_retried(status):
     error = SimpleNamespace(status_code=status, headers={}, json=lambda: {'error': {'message': 'overloaded'}})
     request = Mock(side_effect=[error, ok()])
-    e = engine(request)
+    e = engine(request, auto_limits=True)
     assert e.generate_audio('Hello')[:4] == b'RIFF'
     assert request.call_count == 2
 
@@ -341,7 +341,7 @@ def test_server_error_gives_up_after_retries():
     error = SimpleNamespace(status_code=503, headers={}, json=lambda: {'error': {'message': 'overloaded'}})
     request = Mock(side_effect=[error, error, error])
     with pytest.raises(GeminiTTSError, match='503'):
-        engine(request, max_retries=2).generate_audio('Hello')
+        engine(request, max_retries=2, auto_limits=True).generate_audio('Hello')
     assert request.call_count == 3
 
 
@@ -503,3 +503,60 @@ def test_effective_limit_takes_the_stricter():
     assert effective_limit(0, 3) == 3
     assert effective_limit(9, 3) == 3
     assert reported_quota_limit(SimpleNamespace(json=lambda: {})) is None
+
+
+def test_defaults_keep_upstream_request_behaviour(tmp_path):
+    """No limits and no limit learning: no budget, no server-error retries, 429 retried then failed."""
+    from src.engines.gemini_tts_engine import GeminiTTSError
+    server = SimpleNamespace(status_code=503, headers={}, json=lambda: {'error': {'message': 'overloaded'}})
+    request = Mock(side_effect=[server, ok()])
+    with pytest.raises(GeminiTTSError, match='503'):
+        engine(request, tmp_path).generate_audio('Hello')
+    assert request.call_count == 1
+    daily = quota_429('GenerateRequestsPerDayPerProjectPerModel')
+    request = Mock(side_effect=[daily, daily])
+    e = engine(request, tmp_path, max_retries=1)
+    with pytest.raises(GeminiTTSError, match='429'):
+        e.generate_audio('Hello')
+    assert request.call_count == 2  # Retry-After/backoff then fail, as before
+    e._sleep.assert_called_once_with(1)
+    assert not (tmp_path / 'q.json').exists()  # nothing recorded without quota-aware mode
+    assert e.quota_aware is False
+
+
+def test_raising_the_daily_limit_takes_effect_immediately():
+    fake = FakeTime(datetime(2026, 12, 20, 12, tzinfo=timezone.utc))
+    b = budget(fake)
+    for _ in range(3):
+        b.acquire(0, 3)
+    with pytest.raises(GeminiQuotaExhausted):
+        b.acquire(0, 3)
+    b.acquire(0, 100)  # e.g. switched from the Free preset to Tier 1
+    assert b.usage()['count'] == 4
+
+
+def test_googles_daily_exhaustion_still_holds_after_raising_limit():
+    fake = FakeTime(datetime(2026, 12, 20, 12, tzinfo=timezone.utc))
+    b = budget(fake)
+    b.mark_daily_exhausted(100)
+    with pytest.raises(GeminiQuotaExhausted):
+        b.acquire(0, 10000)
+
+
+def test_refused_requests_are_refunded_and_patiently_retried():
+    minute = quota_429('GenerateRequestsPerMinutePerProjectPerModel', '5s')
+    request = Mock(side_effect=[minute, minute, minute, ok()])
+    e = engine(request, rpd_limit=100, max_retries=1)
+    assert e.generate_audio('Hello')[:4] == b'RIFF'
+    assert request.call_count == 4  # more than max_retries=1: waiting is free
+    assert e.budget.usage()['count'] == 1  # only the served request counts
+
+
+def test_optimize_endpoint_respects_admin_check(monkeypatch, tmp_path):
+    import app as app_module
+    monkeypatch.setattr(app_module, 'CONFIG_FILE', str(tmp_path / 'config.json'))
+    monkeypatch.setattr(app_module.api_access, 'access_mode', lambda config: app_module.api_access.KEY_REQUIRED)
+    monkeypatch.setattr(app_module, '_network_api_settings_admin', lambda config: False)
+    response = app_module.app.test_client().post('/api/gemini-tts/optimize', json={'tier': 'tier1'})
+    assert response.status_code == 403
+    assert app_module.load_config()['gemini_tts_rpd_limit'] == 0

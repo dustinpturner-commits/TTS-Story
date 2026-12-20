@@ -165,7 +165,8 @@ class GeminiRequestBudget:
         self._clock = clock
         self._now = now
         self._sleep = sleep
-        self._lock = threading.Lock()
+        # Share the store's lock: records are mutated and serialized together.
+        self._lock = state._lock
         self._sent: Deque[float] = deque()
 
     def acquire(self, rpm_limit: int, rpd_limit: int) -> None:
@@ -177,17 +178,17 @@ class GeminiRequestBudget:
             with self._lock:
                 now = self._now()
                 record = self._store.record(self.budget_id, now)
+                # Only Google's own "daily quota used up" is remembered until
+                # the reset. The local cap is re-checked against the current
+                # limit, so raising the limit takes effect immediately.
                 exhausted_until = record.get("exhausted_until")
                 if exhausted_until:
                     until = datetime.fromisoformat(exhausted_until)
                     if until > now:
-                        raise GeminiQuotaExhausted(self._daily_message(rpd_limit), until)
+                        raise GeminiQuotaExhausted(self._daily_message(rpd_limit, from_google=True), until)
                     record["exhausted_until"] = None
                 if rpd_limit > 0 and record["count"] >= rpd_limit:
-                    until = next_daily_reset(now) + RESET_MARGIN
-                    record["exhausted_until"] = until.isoformat()
-                    self._store.save()
-                    raise GeminiQuotaExhausted(self._daily_message(rpd_limit), until)
+                    raise GeminiQuotaExhausted(self._daily_message(rpd_limit), next_daily_reset(now) + RESET_MARGIN)
                 wait = 0.0
                 if rpm_limit > 0:
                     tick = self._clock()
@@ -201,6 +202,13 @@ class GeminiRequestBudget:
                     self._store.save()
                     return
             self._sleep(min(max(wait, 0.25), RPM_WINDOW_SECONDS))
+
+    def refund(self) -> None:
+        """Return a request Google refused with a 429 (it was not served)."""
+        with self._lock:
+            record = self._store.record(self.budget_id, self._now())
+            record["count"] = max(0, record["count"] - 1)
+            self._store.save()
 
     def mark_daily_exhausted(self, rpd_limit: int = 0) -> GeminiQuotaExhausted:
         """Record a daily-quota 429 from Google and return the exception to raise."""
@@ -286,7 +294,7 @@ class GeminiBudgetStore:
             return
         with self._lock:
             try:
-                write_json_atomic(self.path, self._records)
+                write_json_atomic(self.path, {key: dict(value) for key, value in self._records.items()})
             except OSError as exc:  # Never fail synthesis over bookkeeping.
                 logger.warning("Could not save Gemini quota usage to %s: %s", self.path, exc)
 

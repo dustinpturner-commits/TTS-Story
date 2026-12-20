@@ -106,6 +106,9 @@ class GeminiTTSEngine(OpenAITTSEngine):
 
     # Google server errors that are usually temporary (overloaded, timeout).
     RETRYABLE_STATUS = frozenset({408, 500, 502, 503, 504})
+    # In quota-aware mode a per-minute 429 is waited out this many times
+    # before the chunk fails; waiting costs nothing.
+    QUOTA_AWARE_RATE_RETRIES = 8
 
     def __init__(self, api_key="", *, engine_name="gemini_tts", rpm_limit=0, rpd_limit=0,
                  quota_state_path=None, audio_cache_dir=None, audio_cache_max_mb=0,
@@ -122,6 +125,10 @@ class GeminiTTSEngine(OpenAITTSEngine):
         self.budget = get_budget(self.api_key, self.model_id, quota_state_path)
         # Learn limits from Google's 429 responses and never exceed them.
         self.auto_limits = bool(auto_limits)
+        # Quota-aware mode (any limit or limit learning on): shared budget,
+        # pause on a spent daily quota, server-error retries and patient
+        # per-minute retries. Off, requests behave exactly as before.
+        self.quota_aware = bool(self.rpm_limit or self.rpd_limit or self.auto_limits)
         max_mb = max(0, int(audio_cache_max_mb or 0))
         self.audio_cache = get_cache(audio_cache_dir, max_mb * 1024 * 1024) if audio_cache_dir and max_mb else None
 
@@ -193,35 +200,48 @@ class GeminiTTSEngine(OpenAITTSEngine):
         """Send one request (with retries) and return mono PCM WAV before effects."""
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_id}:generateContent"
         sink["requests"] = 0
-        for attempt in range(self.max_retries + 1):
-            # Raises GeminiQuotaExhausted, without sending, once the day's
-            # budget is spent; the job layer pauses until the reset.
-            rpm_limit, rpd_limit = self._limits()
-            self.budget.acquire(rpm_limit, rpd_limit)
+        rate_retries = max(self.max_retries, self.QUOTA_AWARE_RATE_RETRIES) if self.quota_aware else self.max_retries
+        attempt = 0
+        while True:
+            if self.quota_aware:
+                # Raises GeminiQuotaExhausted, without sending, once the day's
+                # budget is spent; the job layer pauses until the reset.
+                rpm_limit, rpd_limit = self._limits()
+                self.budget.acquire(rpm_limit, rpd_limit)
             sink["requests"] += 1
             try:
                 response = self._request("POST", url, headers=self.headers, json=payload, timeout=(10, self.timeout), allow_redirects=False)
             except requests.RequestException as exc:
                 raise GeminiTTSError("Gemini TTS connection failed. The request may have been billed; automatic retry was stopped.") from exc
-            if response.status_code == 429:
-                daily, suggested = classify_rate_limit(response)
-                if self.auto_limits:
-                    self.budget.learn_limit("rpd" if daily else "rpm", reported_quota_limit(response))
-                if daily:
-                    raise self.budget.mark_daily_exhausted(self._limits()[1])
-                if attempt < self.max_retries:
+            status = response.status_code
+            if status == 429:
+                if self.quota_aware:
+                    self.budget.refund()  # A refused request was not served.
+                    daily, suggested = classify_rate_limit(response)
+                    if self.auto_limits:
+                        self.budget.learn_limit("rpd" if daily else "rpm", reported_quota_limit(response))
+                    if daily:
+                        raise self.budget.mark_daily_exhausted(self._limits()[1])
+                else:
+                    try:
+                        suggested = float(response.headers.get("Retry-After"))
+                    except (TypeError, ValueError):
+                        suggested = None
+                if attempt < rate_retries:
                     delay = suggested if suggested is not None else 2 ** attempt
                     self._sleep(max(0, min(delay, 60)))
+                    attempt += 1
                     continue
-            elif response.status_code in self.RETRYABLE_STATUS and attempt < self.max_retries:
+            elif self.quota_aware and status in self.RETRYABLE_STATUS and attempt < self.max_retries:
                 self._sleep(min(2 ** (attempt + 1), 60))
+                attempt += 1
                 continue
-            if not 200 <= response.status_code < 300:
+            if not 200 <= status < 300:
                 try:
                     detail = str(response.json().get("error", {}).get("message", ""))
                 except (ValueError, AttributeError):
                     detail = ""
-                raise GeminiTTSError(f"Gemini TTS HTTP {response.status_code}: {detail.replace(self.api_key, '[redacted]')[:300]}")
+                raise GeminiTTSError(f"Gemini TTS HTTP {status}: {detail.replace(self.api_key, '[redacted]')[:300]}")
             break
         try:
             data = response.json()

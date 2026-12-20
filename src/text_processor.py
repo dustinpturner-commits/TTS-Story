@@ -175,8 +175,9 @@ class TextProcessor:
 
         Two neighbours merge only when they share the speaker and the exact
         direction (or both have none), neither is a standalone pause marker,
-        and the joined text fits ``char_limit``. Passages are joined with a
-        blank line so paragraph breaks survive. Nothing is dropped or reordered.
+        and the joined text fits ``char_limit``. Nothing is dropped or
+        reordered. (Chunking later normalizes whitespace, so the paragraph
+        break between joined passages is not kept.)
         """
         merged: List[Dict] = []
         for segment in segments:

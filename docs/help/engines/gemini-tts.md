@@ -67,19 +67,19 @@ On the free tier, Google may use what you send to improve its products, and peop
 
 Under **Settings → Engines → Gemini TTS → Quota & request budget**:
 
-- **Merge consecutive passages by the same speaker** joins neighbouring passages that share a speaker and direction, up to **Target chunk size**, so each request carries more text. Passages with different directions, other speakers and pause markers are never joined. The setting is saved with each job, so it applies to jobs created after you change it.
+- **Merge consecutive passages by the same speaker** joins neighbouring passages that share a speaker and direction, up to **Target chunk size**, so each request carries more text. Passages with different directions, other speakers and pause markers are never joined. Directed scripts usually give each passage its own direction, so merging saves the most on undirected scripts and on runs of narration that share a direction. The setting is saved with each job, so it applies to jobs created after you change it.
 - **Requests per minute** paces requests so parallel requests and concurrent jobs stay under your RPM. Set it just under the limit shown in AI Studio.
 - **Requests per day** stops sending once the day's count is reached. Counts are kept per key and model, survive restarts, and reset at midnight Pacific time.
 
-When the daily limit is reached, or Google reports that the daily quota is used up, the job pauses instead of failing. Finished chunks are kept, the queue shows when it will resume, and it resumes automatically after the reset while TTS-Story is running (including after a restart). **Resume** tries earlier, but the job pauses again without sending anything while that key and model are still marked as used up for the day. **Cancel** stops it. A per-minute rate limit from Google is still retried after the delay it suggests.
+With a per-minute or per-day limit set, or **Learn limits from Google** on, TTS-Story works in quota-aware mode. When the daily limit is reached, or Google reports that the daily quota is used up, the job pauses instead of failing. Finished chunks are kept, the queue shows when it will resume, and it resumes automatically after the reset while TTS-Story is running (including after a restart). **Resume** tries earlier, but the job pauses again without sending anything while that key and model are still marked as used up for the day. **Cancel** stops it. A per-minute rate limit from Google is waited out (several times if needed) after the delay it suggests; refused requests don't count against your daily limit. Raising **Requests per day** takes effect immediately, but a quota that Google itself reported as used up stays paused until the reset.
 
 **Learn limits from Google** uses a smaller quota that Google reports in a rate-limit response for the rest of that day, so a wrong or outdated setting costs at most one refused request.
 
-Leave both limits at 0 to keep the previous behaviour, where only Google's responses pace requests.
+Leave both limits at 0 and **Learn limits from Google** off to keep the previous behaviour: no local pacing, rate limits retried briefly and then reported as an error, and server errors not retried.
 
 **Reuse earlier takes** keeps generated Gemini audio on this computer, up to the size you set, and reuses a take when the same text is rendered again with the same model, voice and direction. Re-running a chapter, or re-tagging part of it, then sends requests only for passages that changed. Speed and pitch are applied after the cache, so changing them still reuses the take. **Regenerate** in review always asks Google for a new take and stores that one instead. Audio takes about 3 MB per minute; the oldest unused takes are removed first. Set 0 to turn it off.
 
-Google server errors that are usually temporary (500, 502, 503, 504 and request timeouts) are retried with a short wait before the chunk fails.
+In quota-aware mode, Google server errors that are usually temporary (500, 502, 503, 504 and request timeouts) are retried with a short wait before the chunk fails.
 
 The queue shows each job's provider requests, tokens reported by Google and chunks reused from the cache.
 
