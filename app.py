@@ -2649,11 +2649,28 @@ def _build_job_payload(job_id: str, text: str, job_entry: Dict[str, Any]) -> Dic
     }
 
 
+# Settings that only pace requests or reuse audio. A resumed job takes the
+# current values, so jobs created before quota settings changed still get
+# them. Settings that shape chunks (merging, chunk size) stay as saved,
+# because chunk numbering must match the finished chunks.
+RESUME_LIVE_SETTINGS = (
+    "gemini_tts_rpm_limit",
+    "gemini_tts_rpd_limit",
+    "gemini_tts_auto_limits",
+    "gemini_tts_audio_cache_mb",
+    "gemini_tts_max_parallel",
+)
+
+
 def _build_job_data_from_entry(job_id: str, job_entry: Dict[str, Any]) -> Dict[str, Any]:
     payload = job_entry.get("job_payload") or {}
     text_path = payload.get("text_path") or job_entry.get("text_path")
     text = _load_job_text(text_path)
-    config = _hydrate_config_secrets(job_entry.get("config_snapshot") or load_config())
+    snapshot = job_entry.get("config_snapshot")
+    if snapshot:
+        current = load_config()
+        snapshot = {**snapshot, **{key: current[key] for key in RESUME_LIVE_SETTINGS if key in current}}
+    config = _hydrate_config_secrets(snapshot or load_config())
     return {
         "job_id": job_id,
         "text": text,

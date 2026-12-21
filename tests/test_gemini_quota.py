@@ -652,3 +652,15 @@ def test_job_pauses_on_temporary_error_and_auto_resumes(monkeypatch, tmp_path):
     entry['status'] = 'processing'
     app_module._process_audio_job(requeued)
     assert rendered == ['a', 'b', 'c'] and entry['status'] == 'completed'
+
+
+def test_resume_takes_current_pacing_but_keeps_chunk_shape(monkeypatch, tmp_path):
+    import app as app_module
+    current = {**app_module.DEFAULT_CONFIG, 'gemini_tts_rpd_limit': 100, 'gemini_tts_auto_limits': True,
+               'gemini_tts_merge_passages': True, 'gemini_tts_chunk_size': 1400}
+    monkeypatch.setattr(app_module, 'load_config', lambda: dict(current))
+    monkeypatch.setattr(app_module, '_load_job_text', lambda path: 'text')
+    old_snapshot = {**app_module.DEFAULT_CONFIG, 'gemini_tts_chunk_size': 1000}
+    data = app_module._build_job_data_from_entry('j', {'config_snapshot': old_snapshot})
+    assert data['config']['gemini_tts_rpd_limit'] == 100 and data['config']['gemini_tts_auto_limits'] is True
+    assert data['config']['gemini_tts_merge_passages'] is False and data['config']['gemini_tts_chunk_size'] == 1000
