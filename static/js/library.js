@@ -1053,6 +1053,7 @@ function renderLibraryPage(items) {
 
         itemCard.innerHTML = `
             <div class="library-item-header library-item-summary" data-job-id="${jobIdAttr}">
+                <input type="checkbox" class="library-item-select" data-job-id="${jobIdAttr}" aria-label="Select for rebuilding" title="Select for Rebuild selected">
                 <div class="library-item-controls" data-job-id="${jobIdAttr}" data-full-story-src="${libraryEscapeAttr(item.full_story ? item.full_story.output_file : '')}" data-full-story-path="${libraryEscapeAttr(item.full_story ? item.full_story.relative_path : '')}">
                     <button type="button" class="library-item-control-btn library-item-play" data-job-id="${jobIdAttr}" data-state="stopped" aria-label="Play"></button>
                 </div>
@@ -2277,6 +2278,18 @@ function closeChunkReviewModal() {
     syncLibraryReviewRowButtons();
 }
 
+function libraryTempoNote(voiceSpeed, buildFactor) {
+    const voice = Number(voiceSpeed) || 1;
+    const build = Number(buildFactor) || 1;
+    const result = voice * build;
+    const base = 'Speeds this speaker up (above 1) or down when chapters are built; pitch is unchanged and nothing is regenerated. Use Rebuild or Preview to hear it.';
+    if (Math.abs(voice - 1) < 0.005) return base;
+    const stretched = Math.abs(build - 1) >= 0.005
+        ? ` The voice is generated at ${voice} and stretched again here, giving ${result.toFixed(2)} overall; for new books, setting the voice's own speed is cleaner than stretching twice.`
+        : ` The voice is generated at ${voice} speed.`;
+    return base + stretched;
+}
+
 function speechCheckStatusText(state) {
     const summary = state.summary || {};
     if (state.running) {
@@ -2357,7 +2370,8 @@ function renderChunkReviewModal(data) {
     chunks.forEach(chunk => {
         const speaker = chunk.speaker || 'default';
         if (!speakerMap.has(speaker)) {
-            speakerMap.set(speaker, { count: 0, voiceLabel: chunk.voice_label || chunk.voice || 'Default' });
+            speakerMap.set(speaker, { count: 0, voiceLabel: chunk.voice_label || chunk.voice || 'Default',
+                voiceSpeed: Number(chunk.voice_assignment?.speed ?? 1) || 1 });
         }
         speakerMap.get(speaker).count++;
         if (!speakerProfileMap.has(speaker) && chunk.voice_assignment?.extra?.speaker_profile) {
@@ -2448,6 +2462,17 @@ function renderChunkReviewModal(data) {
                                 Regenerate all
                             </button>
                         </div>
+                    </div>
+                    <div class="bulk-tempo-section">
+                        <div class="bulk-fx-title">Speed when the book is built</div>
+                        <div class="bulk-tempo-row">
+                            <input type="number" class="bulk-speaker-tempo" data-speaker="${speakerAttr}" min="0.5" max="2" step="0.01"
+                                value="${Number((data.speaker_tempo || {})[speaker] || 1).toFixed(4).replace(/0+$/, '').replace(/\.$/, '.0')}" aria-label="Build speed for ${speakerAttr}">
+                            <button type="button" class="btn btn-sm btn-ghost bulk-speaker-tempo-save" data-speaker="${speakerAttr}">Save</button>
+                            <button type="button" class="btn btn-sm btn-ghost bulk-speaker-tempo-normal" data-speaker="${speakerAttr}"
+                                data-voice-speed="${info.voiceSpeed}" ${Math.abs(info.voiceSpeed - 1) < 0.005 ? 'hidden' : ''}>Undo voice speed ${info.voiceSpeed}</button>
+                        </div>
+                        <small class="bulk-tempo-note" data-speaker="${speakerAttr}">${libraryTempoNote(info.voiceSpeed, (data.speaker_tempo || {})[speaker] || 1)}</small>
                     </div>
                     <div class="bulk-fx-section">
                         <div class="bulk-fx-title">Audio effects</div>
@@ -2609,6 +2634,10 @@ function renderChunkReviewModal(data) {
             <span class="speech-check-hint">Transcribe every passage on this computer and flag any whose words differ from the script (e.g. "Golf" for "Gold").</span>
             <span id="speech-check-status" class="speech-check-status" role="status"></span>
             <button class="btn btn-sm btn-secondary" id="speech-check-run" type="button">Check pronunciation</button>
+            <button class="btn btn-sm btn-primary" id="quality-pass-run" type="button" title="Check pronunciation, regenerate flagged passages once (one Google request each for cloud voices), check again, then rebuild the book">Start automatic quality pass</button>
+            <button class="btn btn-sm btn-ghost" id="build-preview-run" type="button" title="Build about a minute of the first chapter with this book's current pause, loudness and speed settings">Preview first minute</button>
+            <span id="quality-pass-status" class="speech-check-status" role="status"></span>
+            <audio id="build-preview-audio" controls hidden></audio>
         </div>
         <div class="bulk-speaker-section">
             <div class="bulk-speaker-header">
@@ -2652,6 +2681,82 @@ function renderChunkReviewModal(data) {
     wireBatchRebuildEvents(jobId, chunks, engine);
     document.getElementById('speech-check-run')?.addEventListener('click', () => runSpeechCheck(jobId, true));
     runSpeechCheck(jobId, false);
+    document.getElementById('quality-pass-run')?.addEventListener('click', () => {
+        if (!window.confirm('Start the automatic quality pass?\n\nIt checks every passage on this computer, regenerates the flagged ones once (up to 50; for cloud voices each uses one request), checks them again and rebuilds the book.')) return;
+        runQualityPass(jobId, true);
+    });
+    runQualityPass(jobId, false);
+    document.getElementById('build-preview-run')?.addEventListener('click', () => runBuildPreview(jobId));
+    document.querySelectorAll('.bulk-speaker-tempo-save').forEach((button) => button.addEventListener('click', () => {
+        const speaker = button.dataset.speaker;
+        const input = document.querySelector(`.bulk-speaker-tempo[data-speaker="${CSS.escape(speaker)}"]`);
+        saveSpeakerTempo(jobId, speaker, Number(input?.value || 1));
+    }));
+    document.querySelectorAll('.bulk-speaker-tempo-normal').forEach((button) => button.addEventListener('click', () => {
+        const speaker = button.dataset.speaker;
+        const factor = Number((1 / Number(button.dataset.voiceSpeed || 1)).toFixed(4));
+        const input = document.querySelector(`.bulk-speaker-tempo[data-speaker="${CSS.escape(speaker)}"]`);
+        if (input) input.value = factor;
+        saveSpeakerTempo(jobId, speaker, factor);
+    }));
+}
+
+async function saveSpeakerTempo(jobId, speaker, factor) {
+    const note = document.querySelector(`.bulk-tempo-note[data-speaker="${CSS.escape(speaker)}"]`);
+    try {
+        const response = await fetch(`/api/library/${jobId}/speaker-tempo`, {method: 'POST',
+            headers: {'Content-Type': 'application/json'}, body: JSON.stringify({speaker, factor})});
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.error || 'Could not save');
+        if (note) note.textContent = `Saved ${speaker} at ${factor} for this book. Rebuild or Preview to hear it.`;
+    } catch (error) {
+        if (note) note.textContent = error.message;
+    }
+}
+
+async function runBuildPreview(jobId) {
+    const button = document.getElementById('build-preview-run');
+    const audio = document.getElementById('build-preview-audio');
+    const status = document.getElementById('quality-pass-status');
+    if (button) button.disabled = true;
+    if (status) status.textContent = 'Building preview…';
+    try {
+        const response = await fetch(`/api/library/${jobId}/preview`, {method: 'POST',
+            headers: {'Content-Type': 'application/json'}, body: '{}'});
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.error || 'Preview failed');
+        if (audio) { audio.src = data.url; audio.hidden = false; audio.play().catch(() => {}); }
+        if (status) status.textContent = `Preview of the first ${data.chunks} passages with this book's build settings.`;
+    } catch (error) {
+        if (status) status.textContent = error.message;
+    } finally {
+        if (button) button.disabled = false;
+    }
+}
+
+async function runQualityPass(jobId, start) {
+    const status = document.getElementById('quality-pass-status');
+    const button = document.getElementById('quality-pass-run');
+    try {
+        const response = await fetch(`/api/library/${jobId}/quality-pass`, {method: start ? 'POST' : 'GET'});
+        const state = await response.json();
+        if (!response.ok || !state.success) {
+            if (status && start) status.textContent = state.error || 'Quality pass unavailable.';
+            return;
+        }
+        if (status && state.message) status.textContent = state.message;
+        if (button) button.disabled = Boolean(state.running);
+        if (state.running && chunkReviewModalJobId === jobId) {
+            setTimeout(() => runQualityPass(jobId, false), 3000);
+        } else if (!start && state.stage === 'done' && status && status.dataset.wasRunning === '1') {
+            status.dataset.wasRunning = '';
+            restoreToReview(jobId);
+            return;
+        }
+        if (status) status.dataset.wasRunning = state.running ? '1' : (status.dataset.wasRunning || '');
+    } catch (error) {
+        if (status) status.textContent = 'Could not reach TTS-Story.';
+    }
 }
 
 function wireChapterReviewRebuildEvent(jobId, chapterIndex) {
@@ -6457,3 +6562,44 @@ async function clearLibrary() {
         alert('Failed to clear library');
     }
 }
+
+
+// Rebuild several books at once with the current build settings.
+function libraryUpdateRebuildSelected() {
+    const button = document.getElementById('rebuild-selected-books-btn');
+    if (!button) return;
+    const count = document.querySelectorAll('.library-item-select:checked').length;
+    button.disabled = count === 0;
+    button.textContent = count ? `Rebuild selected (${count})` : 'Rebuild selected';
+}
+
+document.addEventListener('click', (event) => {
+    if (event.target.classList?.contains('library-item-select')) {
+        event.stopPropagation();
+        libraryUpdateRebuildSelected();
+    }
+}, true);
+
+document.addEventListener('click', async (event) => {
+    const button = event.target.closest?.('#rebuild-selected-books-btn');
+    if (!button) return;
+    const ids = Array.from(document.querySelectorAll('.library-item-select:checked')).map((box) => box.dataset.jobId);
+    if (!ids.length) return;
+    const status = document.getElementById('library-index-status');
+    button.disabled = true;
+    button.textContent = `Rebuilding ${ids.length}…`;
+    try {
+        const response = await fetch('/api/library/rebuild-many', {method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({job_ids: ids, apply_current_settings: true})});
+        const data = await response.json();
+        const failed = (data.results || []).filter((r) => !r.success);
+        if (status) status.textContent = failed.length
+            ? `Rebuilt ${ids.length - failed.length} of ${ids.length}; ${failed.length} failed (${failed[0].error || 'see the log'}).`
+            : `Rebuilt ${ids.length} ${ids.length === 1 ? 'book' : 'books'} with the current settings.`;
+    } catch (error) {
+        if (status) status.textContent = 'Could not reach TTS-Story.';
+    } finally {
+        document.querySelectorAll('.library-item-select:checked').forEach((box) => { box.checked = false; });
+        libraryUpdateRebuildSelected();
+    }
+});

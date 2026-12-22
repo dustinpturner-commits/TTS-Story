@@ -401,6 +401,7 @@
                         <input type="search" id="library-search-input" placeholder="Search titles" aria-label="Search productions" autocomplete="off" spellcheck="false">
                     </label>
                     <span id="library-index-status" class="screen-subtitle" role="status" aria-live="polite"></span>
+                    <button type="button" id="rebuild-selected-books-btn" class="btn btn-secondary" disabled title="Rebuild the selected books with the current pause, loudness and speed settings (no audio is regenerated)">Rebuild selected</button>
                     <button type="button" id="refresh-library-btn" class="btn btn-ghost"><span class="ms" aria-hidden="true">refresh</span>Refresh</button>
                     <button type="button" id="clear-library-btn" class="btn btn-danger">Clear all</button>
                 </div>
@@ -2428,6 +2429,14 @@
                                     <label for="speaker-tempo">Speed changes when joining</label>
                                     <input type="text" id="speaker-tempo" placeholder="narrator=1.03, tuppence-female=0.98">
                                     <small>Speeds a speaker&rsquo;s passages up (above 1) or down when chapters are built, without changing pitch, so finished audio can be adjusted by rebuilding instead of regenerating. Speaker names as used in your tags; 0.5&ndash;2.0.</small>
+                                </div>
+                                <div class="form-group settings-field-wide">
+                                    <label for="speech-check-install">Pronunciation check</label>
+                                    <div class="speech-install-row">
+                                        <span id="speech-check-install-status">Checking…</span>
+                                        <button type="button" class="btn btn-sm btn-secondary" id="speech-check-install" hidden>Install</button>
+                                    </div>
+                                    <small>Used by Check pronunciation and the automatic quality pass in Library review. Installs the faster-whisper package into TTS-Story&rsquo;s environment; the speech model (about 1.5&nbsp;GB) downloads on first use. Runs on this computer only.</small>
                                 </div>
                                 <div class="form-group">
                                     <label for="pause-marker-three-seconds">*** pause</label>

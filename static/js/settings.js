@@ -3566,3 +3566,48 @@ async function resetSettings() {
         settingsNotify('Failed to reset settings', 'error');
     }
 }
+
+
+// Pronunciation check package: status and one-click install.
+(function setupSpeechCheckInstall() {
+    const statusEl = () => document.getElementById('speech-check-install-status');
+    const buttonEl = () => document.getElementById('speech-check-install');
+    async function refresh(start) {
+        const status = statusEl();
+        const button = buttonEl();
+        if (!status || !button) return;
+        try {
+            const response = await fetch('/api/speech-check/install', {method: start ? 'POST' : 'GET'});
+            const state = await response.json();
+            if (!response.ok || !state.success) {
+                status.textContent = state.error || 'Status unavailable.';
+                return;
+            }
+            if (state.available) {
+                status.textContent = `Installed (model: ${state.model}).`;
+                button.hidden = true;
+            } else if (state.running) {
+                status.textContent = 'Installing… this can take a few minutes.';
+                button.hidden = true;
+                setTimeout(() => refresh(false), 4000);
+            } else {
+                status.textContent = state.error ? `Not installed. ${state.error}` : 'Not installed.';
+                button.hidden = false;
+                button.disabled = false;
+            }
+        } catch (error) {
+            status.textContent = 'Could not reach TTS-Story.';
+        }
+    }
+    document.addEventListener('click', (event) => {
+        if (event.target?.id === 'speech-check-install') {
+            event.target.disabled = true;
+            refresh(true);
+        }
+    });
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => refresh(false));
+    } else {
+        refresh(false);
+    }
+})();

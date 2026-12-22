@@ -2186,3 +2186,28 @@
 #chunk-review-modal .speech-check-status:empty {
     display: none;
 }
+
+
+#chunk-review-modal .bulk-tempo-section {
+    margin: 10px 0;
+}
+
+#chunk-review-modal .bulk-tempo-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+#chunk-review-modal .bulk-speaker-tempo {
+    width: 90px;
+}
+
+#chunk-review-modal #build-preview-audio {
+    height: 32px;
+}
+
+#library-tab .library-item-select {
+    margin: 0 6px 0 0;
+    flex: 0 0 auto;
+}

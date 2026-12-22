@@ -13135,6 +13135,245 @@ def library_speech_check(job_id):
     return jsonify(_speech_check_status(job_id, job_dir))
 
 
+QUALITY_PASS_MAX_REGENERATIONS = 50
+_quality_pass_state: Dict[str, Dict[str, Any]] = {}
+_quality_pass_lock = threading.Lock()
+
+
+def _settings_change_allowed() -> bool:
+    config = load_config()
+    return not (api_access.access_mode(config) == api_access.KEY_REQUIRED
+                and not _network_api_settings_admin(config))
+
+
+def _flagged_chunks(job_dir: Path) -> List[Dict[str, Any]]:
+    meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
+    results = speech_check.load_results(job_dir)
+    flagged = []
+    for chunk in meta.get("chunks") or []:
+        entry = speech_check.current_result(results, chunk, job_dir)
+        if entry and entry.get("status") == "mismatch":
+            flagged.append(chunk)
+    return flagged
+
+
+def _set_quality_pass(job_id: str, **changes: Any) -> None:
+    with _quality_pass_lock:
+        _quality_pass_state.setdefault(job_id, {}).update(changes)
+
+
+def _run_quality_pass(job_id: str, job_dir: Path, model: str) -> None:
+    """Check pronunciation, regenerate flagged passages once, re-check, rebuild."""
+    try:
+        transcriber = speech_check.Transcriber(model)
+        _set_quality_pass(job_id, stage="check", message="Checking pronunciation…")
+        speech_check.check_job(job_dir, transcriber, progress=lambda done, total: _set_quality_pass(
+            job_id, message=f"Checking pronunciation: {done} of {total}"))
+        flagged = _flagged_chunks(job_dir)
+        _set_quality_pass(job_id, flagged=len(flagged))
+        to_fix = flagged[:QUALITY_PASS_MAX_REGENERATIONS]
+        if to_fix:
+            _set_quality_pass(job_id, stage="regenerate", message=f"Regenerating {len(to_fix)} flagged passages…")
+            with app.test_request_context(method="POST"):
+                restore = restore_library_item_to_review(job_id)
+            restore_response = restore[0] if isinstance(restore, tuple) else restore
+            if not (restore_response.get_json() or {}).get("success"):
+                raise RuntimeError("Could not open the book for regeneration.")
+            for chunk in to_fix:
+                _schedule_chunk_regeneration(job_id, str(chunk.get("id")), str(chunk.get("text") or "").strip(), {})
+            while True:
+                with queue_lock:
+                    tasks = (jobs.get(job_id) or {}).get("regen_tasks") or {}
+                    states = [tasks.get(str(c.get("id")), {}).get("status") for c in to_fix]
+                done = sum(1 for state in states if state in {"completed", "failed"})
+                _set_quality_pass(job_id, message=f"Regenerating flagged passages: {done} of {len(to_fix)}")
+                if done == len(to_fix):
+                    break
+                time.sleep(2)
+            failed = sum(1 for state in states if state == "failed")
+            _set_quality_pass(job_id, regenerated=len(to_fix) - failed, regeneration_failed=failed,
+                              stage="recheck", message="Checking the new takes…")
+            speech_check.check_job(job_dir, transcriber)
+        still = _flagged_chunks(job_dir)
+        _set_quality_pass(job_id, still_flagged=len(still), stage="rebuild", message="Rebuilding chapters…")
+        _rebuild_library_all(job_id)
+        summary = (f"Done: {len(flagged)} passages flagged, {len(to_fix)} regenerated"
+                   + (f" ({len(flagged) - len(to_fix)} over the limit of {QUALITY_PASS_MAX_REGENERATIONS} left)"
+                      if len(flagged) > len(to_fix) else "")
+                   + f", {len(still)} still flagged (listen to these), book rebuilt.")
+        _set_quality_pass(job_id, stage="done", message=summary)
+    except Exception as exc:
+        logger.error("Quality pass failed for %s: %s", job_id, exc, exc_info=True)
+        _set_quality_pass(job_id, stage="error", message=f"Quality pass stopped: {exc}")
+    finally:
+        _set_quality_pass(job_id, running=False, finished_at=datetime.now().isoformat())
+
+
+@app.route('/api/library/<job_id>/quality-pass', methods=['GET', 'POST'])
+def library_quality_pass(job_id):
+    """Start (POST) or report (GET) the quality pass for a book."""
+    job_dir = OUTPUT_DIR / job_id
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id or "") or not (job_dir / "chunks_metadata.json").exists():
+        return jsonify({"success": False, "error": "No chunk data available for this item"}), 404
+    if request.method == 'POST':
+        if not speech_check.Transcriber.available():
+            return jsonify({"success": False, "error": "Install the pronunciation check first (Settings → Audio & generation)."}), 400
+        if not (job_dir / "review_manifest.json").exists():
+            return jsonify({"success": False, "error": "This book has no review data to rebuild from."}), 400
+        with _quality_pass_lock:
+            if (_quality_pass_state.get(job_id) or {}).get("running"):
+                return jsonify({"success": True, **_quality_pass_state[job_id]})
+            _quality_pass_state[job_id] = {"running": True, "stage": "start", "message": "Starting…",
+                                           "started_at": datetime.now().isoformat()}
+        model = str(load_config().get("speech_check_model") or speech_check.DEFAULT_MODEL)
+        threading.Thread(target=_run_quality_pass, args=(job_id, job_dir, model),
+                         name=f"quality-pass-{job_id[:8]}", daemon=True).start()
+    with _quality_pass_lock:
+        state = dict(_quality_pass_state.get(job_id) or {})
+    return jsonify({"success": True, "max_regenerations": QUALITY_PASS_MAX_REGENERATIONS, **state})
+
+
+_ASSEMBLY_KEYS = ("natural_pauses", "chunk_leveling", "inter_chunk_silence_ms", "intro_silence_ms",
+                  "output_format", "output_bitrate_kbps")
+
+
+@app.route('/api/library/rebuild-many', methods=['POST'])
+def library_rebuild_many():
+    """Rebuild several books, optionally with the current assembly settings."""
+    data = request.get_json(silent=True) or {}
+    job_ids = [str(j) for j in (data.get("job_ids") or []) if re.fullmatch(r"[A-Za-z0-9._-]+", str(j))]
+    if not job_ids:
+        return jsonify({"success": False, "error": "Select at least one book."}), 400
+    apply_current = bool(data.get("apply_current_settings", True))
+    current = load_config()
+    results = []
+    for job_id in job_ids:
+        job_dir = OUTPUT_DIR / job_id
+        try:
+            if apply_current and job_dir.exists():
+                metadata = load_job_metadata(job_dir) or {}
+                for key in _ASSEMBLY_KEYS:
+                    if key in current:
+                        metadata[key] = current[key]
+                if not metadata.get("speaker_tempo_custom"):
+                    metadata["speaker_tempo"] = current.get("speaker_tempo") or ""
+                save_job_metadata(job_dir, metadata)
+            _rebuild_library_all(job_id)
+            results.append({"job_id": job_id, "success": True})
+        except Exception as exc:
+            logger.error("Batch rebuild failed for %s: %s", job_id, exc, exc_info=True)
+            results.append({"job_id": job_id, "success": False, "error": str(exc)[:200]})
+    return jsonify({"success": all(r["success"] for r in results), "results": results})
+
+
+PREVIEW_SECONDS = 60.0
+
+
+@app.route('/api/library/<job_id>/preview', methods=['POST'])
+def library_preview(job_id):
+    """Build about a minute of the first chapter with this book's current build settings."""
+    import soundfile as sf
+
+    job_dir = OUTPUT_DIR / job_id
+    manifest_path = job_dir / "review_manifest.json"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id or "") or not manifest_path.exists():
+        return jsonify({"success": False, "error": "This book has no review data to preview."}), 404
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    chapters = [c for c in manifest.get("chapters") or [] if c.get("chunk_files")]
+    data = request.get_json(silent=True) or {}
+    index = int(data.get("chapter", 0) or 0)
+    files = (chapters[min(index, len(chapters) - 1)]["chunk_files"] if chapters
+             else manifest.get("all_full_story_chunks") or [])
+    picked, seconds = [], 0.0
+    for rel in files:
+        path = job_dir / rel
+        if not path.exists():
+            continue
+        picked.append(str(path))
+        try:
+            seconds += sf.info(str(path)).duration
+        except Exception:
+            pass
+        if seconds >= PREVIEW_SECONDS:
+            break
+    if not picked:
+        return jsonify({"success": False, "error": "No audio found for the preview."}), 404
+    merger = _build_review_merger(_load_library_merge_options(job_dir, manifest))
+    out_dir = job_dir / "preview"
+    out_dir.mkdir(exist_ok=True)
+    out = out_dir / "preview.mp3"
+    _remove_existing_output(out)
+    merger.merge_wav_files(input_files=picked, output_path=str(out), format="mp3", cleanup_chunks=False)
+    return jsonify({"success": True, "url": f"/static/audio/{job_id}/preview/preview.mp3?t={int(time.time())}",
+                    "chunks": len(picked)})
+
+
+def _effective_speaker_tempo(job_dir: Path) -> Dict[str, float]:
+    from src.speech_layout import parse_speaker_tempo
+    options = _load_library_merge_options(job_dir, {})
+    return parse_speaker_tempo(options.get("speaker_tempo") or {})
+
+
+@app.route('/api/library/<job_id>/speaker-tempo', methods=['GET', 'POST'])
+def library_speaker_tempo(job_id):
+    """Per-book speed change per speaker, applied when chapters are built."""
+    from src.speech_layout import parse_speaker_tempo
+    job_dir = OUTPUT_DIR / job_id
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id or "") or not job_dir.exists():
+        return jsonify({"success": False, "error": "Item not found"}), 404
+    if request.method == 'POST':
+        data = request.get_json(silent=True) or {}
+        tempo = _effective_speaker_tempo(job_dir)
+        speaker = str(data.get("speaker") or "").strip()
+        try:
+            factor = float(data.get("factor"))
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "error": "Enter a speed between 0.5 and 2.0."}), 400
+        if not speaker or not 0.5 <= factor <= 2.0:
+            return jsonify({"success": False, "error": "Enter a speed between 0.5 and 2.0."}), 400
+        if abs(factor - 1.0) < 0.005:
+            tempo.pop(speaker, None)
+        else:
+            tempo[speaker] = round(factor, 4)
+        metadata = load_job_metadata(job_dir) or {}
+        metadata["speaker_tempo"] = ", ".join(f"{k}={v}" for k, v in sorted(tempo.items()))
+        metadata["speaker_tempo_custom"] = True
+        save_job_metadata(job_dir, metadata)
+    return jsonify({"success": True, "speaker_tempo": _effective_speaker_tempo(job_dir)})
+
+
+_speech_install_state: Dict[str, Any] = {"running": False, "log": "", "error": None}
+
+
+@app.route('/api/speech-check/install', methods=['GET', 'POST'])
+def speech_check_install():
+    """Report or install the optional faster-whisper package used by the pronunciation check."""
+    if request.method == 'POST' and not speech_check.Transcriber.available():
+        if not _settings_change_allowed():
+            return jsonify({"success": False, "error": "Installing requires access from the host or a remote administrator token."}), 403
+        if not _speech_install_state["running"]:
+            _speech_install_state.update(running=True, log="", error=None)
+
+            def install():
+                try:
+                    result = subprocess.run([sys.executable, "-m", "pip", "install", "faster-whisper"],
+                                            capture_output=True, text=True)
+                    _speech_install_state["log"] = (result.stdout + result.stderr)[-2000:]
+                    if result.returncode != 0:
+                        _speech_install_state["error"] = "pip could not install faster-whisper; see the log."
+                    import importlib
+                    importlib.invalidate_caches()
+                except Exception as exc:
+                    _speech_install_state["error"] = str(exc)[:300]
+                finally:
+                    _speech_install_state["running"] = False
+
+            threading.Thread(target=install, name="speech-check-install", daemon=True).start()
+    return jsonify({"success": True, "available": speech_check.Transcriber.available(),
+                    "model": load_config().get("speech_check_model") or speech_check.DEFAULT_MODEL,
+                    **_speech_install_state})
+
+
 @app.route('/api/library/<job_id>/chunks', methods=['GET'])
 def get_library_item_chunks(job_id):
     """Get chunk metadata for a library item."""
@@ -13220,6 +13459,7 @@ def get_library_item_chunks(job_id):
             "has_chapters": len(chapters) > 1,
             "has_books": len(books) > 0,
             "full_story_available": full_story_available,
+            "speaker_tempo": _effective_speaker_tempo(job_dir),
         })
 
     except Exception as exc:
@@ -13925,125 +14165,133 @@ def rebuild_library_selected_chapters(job_id):
         return jsonify({"success": False, "error": "Failed to rebuild selected chapters"}), 500
 
 
+class LibraryRebuildError(RuntimeError):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _rebuild_library_all(job_id: str) -> Dict[str, Any]:
+    """Rebuild all chapter outputs and the full story of a job from its review chunks."""
+    job_dir = OUTPUT_DIR / job_id
+    if not job_dir.exists():
+        raise LibraryRebuildError("Item not found", 404)
+
+    manifest_path = job_dir / "review_manifest.json"
+    if not manifest_path.exists():
+        raise LibraryRebuildError("Review manifest not found", 404)
+    with manifest_path.open("r", encoding="utf-8") as handle:
+        manifest = json.load(handle)
+
+    chapters = manifest.get("chapters") or []
+    all_full_story_chunks = manifest.get("all_full_story_chunks") or []
+
+    config_snapshot = _load_library_merge_options(job_dir, manifest)
+    output_format = config_snapshot.get("output_format") or "mp3"
+    merger = _build_review_merger(config_snapshot)
+    rebuilt_chapters = []
+
+    # Collect chapter merge tasks for parallel processing
+    merge_tasks = []
+    for target in chapters:
+        chunk_files = target.get("chunk_files") or []
+        if not chunk_files:
+            continue
+        chunk_paths = [str(job_dir / rel_path) for rel_path in chunk_files]
+        missing = [p for p in chunk_paths if not Path(p).exists()]
+        if missing:
+            continue
+
+        chapter_index = int(target.get("index") or 0)
+        output_path = _resolve_chapter_output_path(job_dir, target, output_format, chapter_index)
+        merge_tasks.append({
+            "target": target,
+            "chapter_index": chapter_index,
+            "chunk_paths": chunk_paths,
+            "output_path": output_path,
+        })
+    
+    # Execute chapter merges in parallel with dynamic worker allocation
+    if merge_tasks:
+        def all_merge_wrapper(task):
+            """Wrapper function for parallel merge in rebuild all operation"""
+            target = task["target"]
+            chunk_paths = task["chunk_paths"]
+            output_path = task["output_path"]
+            
+            _remove_existing_output(output_path)
+            merger.merge_wav_files(
+                input_files=chunk_paths,
+                output_path=str(output_path),
+                format=output_format,
+                cleanup_chunks=False,
+            )
+            return task
+        
+        # Use CPU count for dynamic worker allocation, capped at total tasks
+        max_workers = min(os.cpu_count() or 4, len(merge_tasks))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_task = {executor.submit(all_merge_wrapper, task): task for task in merge_tasks}
+            
+            for future in concurrent.futures.as_completed(future_to_task):
+                try:
+                    task = future.result()
+                    target = task["target"]
+                    output_path = task["output_path"]
+                    
+                    rel_path = (Path(target.get("chapter_dir") or ".") / output_path.name).as_posix()
+                    if rel_path.startswith("./"):
+                        rel_path = rel_path[2:]
+                    chapter_entry = {
+                        "index": target.get("index"),
+                        "title": target.get("title"),
+                        "file_url": f"/static/audio/{job_id}/{rel_path}",
+                        "relative_path": rel_path,
+                        "format": output_format,
+                    }
+                    _update_metadata_chapter(job_id, job_dir, chapter_entry)
+                    rebuilt_chapters.append(chapter_entry)
+                except Exception as e:
+                    logger.error(f"Merge task failed for chapter {task['target'].get('index')}: {e}")
+                    raise
+
+    full_story_entry = None
+    if all_full_story_chunks:
+        chunk_paths = [str(job_dir / rel_path) for rel_path in all_full_story_chunks]
+        missing = [p for p in chunk_paths if not Path(p).exists()]
+        if not missing:
+            full_story_name = f"full_story.{output_format}"
+            full_story_path = job_dir / full_story_name
+            _remove_existing_output(full_story_path)
+            merger.merge_wav_files(
+                input_files=chunk_paths,
+                output_path=str(full_story_path),
+                format=output_format,
+                cleanup_chunks=False,
+            )
+            full_story_entry = {
+                "title": "Full Story",
+                "file_url": f"/static/audio/{job_id}/{full_story_name}",
+                "relative_path": full_story_name,
+                "format": output_format,
+            }
+            _update_metadata_full_story(job_id, job_dir, full_story_entry)
+
+    invalidate_library_cache()
+    return {"chapters": rebuilt_chapters, "full_story": full_story_entry}
+
+
 @app.route('/api/library/<job_id>/rebuild/all', methods=['POST'])
 def rebuild_library_all(job_id):
     """Rebuild all chapter outputs and full story from review chunks."""
     try:
-        job_dir = OUTPUT_DIR / job_id
-        if not job_dir.exists():
-            return jsonify({"success": False, "error": "Item not found"}), 404
-
-        manifest_path = job_dir / "review_manifest.json"
-        if not manifest_path.exists():
-            return jsonify({"success": False, "error": "Review manifest not found"}), 404
-
-        with manifest_path.open("r", encoding="utf-8") as handle:
-            manifest = json.load(handle)
-
-        chapters = manifest.get("chapters") or []
-        all_full_story_chunks = manifest.get("all_full_story_chunks") or []
-
-        config_snapshot = _load_library_merge_options(job_dir, manifest)
-        output_format = config_snapshot.get("output_format") or "mp3"
-        merger = _build_review_merger(config_snapshot)
-        rebuilt_chapters = []
-
-        # Collect chapter merge tasks for parallel processing
-        merge_tasks = []
-        for target in chapters:
-            chunk_files = target.get("chunk_files") or []
-            if not chunk_files:
-                continue
-            chunk_paths = [str(job_dir / rel_path) for rel_path in chunk_files]
-            missing = [p for p in chunk_paths if not Path(p).exists()]
-            if missing:
-                continue
-
-            chapter_index = int(target.get("index") or 0)
-            output_path = _resolve_chapter_output_path(job_dir, target, output_format, chapter_index)
-            merge_tasks.append({
-                "target": target,
-                "chapter_index": chapter_index,
-                "chunk_paths": chunk_paths,
-                "output_path": output_path,
-            })
-        
-        # Execute chapter merges in parallel with dynamic worker allocation
-        if merge_tasks:
-            def all_merge_wrapper(task):
-                """Wrapper function for parallel merge in rebuild all operation"""
-                target = task["target"]
-                chunk_paths = task["chunk_paths"]
-                output_path = task["output_path"]
-                
-                _remove_existing_output(output_path)
-                merger.merge_wav_files(
-                    input_files=chunk_paths,
-                    output_path=str(output_path),
-                    format=output_format,
-                    cleanup_chunks=False,
-                )
-                return task
-            
-            # Use CPU count for dynamic worker allocation, capped at total tasks
-            max_workers = min(os.cpu_count() or 4, len(merge_tasks))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                future_to_task = {executor.submit(all_merge_wrapper, task): task for task in merge_tasks}
-                
-                for future in concurrent.futures.as_completed(future_to_task):
-                    try:
-                        task = future.result()
-                        target = task["target"]
-                        output_path = task["output_path"]
-                        
-                        rel_path = (Path(target.get("chapter_dir") or ".") / output_path.name).as_posix()
-                        if rel_path.startswith("./"):
-                            rel_path = rel_path[2:]
-                        chapter_entry = {
-                            "index": target.get("index"),
-                            "title": target.get("title"),
-                            "file_url": f"/static/audio/{job_id}/{rel_path}",
-                            "relative_path": rel_path,
-                            "format": output_format,
-                        }
-                        _update_metadata_chapter(job_id, job_dir, chapter_entry)
-                        rebuilt_chapters.append(chapter_entry)
-                    except Exception as e:
-                        logger.error(f"Merge task failed for chapter {task['target'].get('index')}: {e}")
-                        raise
-
-        full_story_entry = None
-        if all_full_story_chunks:
-            chunk_paths = [str(job_dir / rel_path) for rel_path in all_full_story_chunks]
-            missing = [p for p in chunk_paths if not Path(p).exists()]
-            if not missing:
-                full_story_name = f"full_story.{output_format}"
-                full_story_path = job_dir / full_story_name
-                _remove_existing_output(full_story_path)
-                merger.merge_wav_files(
-                    input_files=chunk_paths,
-                    output_path=str(full_story_path),
-                    format=output_format,
-                    cleanup_chunks=False,
-                )
-                full_story_entry = {
-                    "title": "Full Story",
-                    "file_url": f"/static/audio/{job_id}/{full_story_name}",
-                    "relative_path": full_story_name,
-                    "format": output_format,
-                }
-                _update_metadata_full_story(job_id, job_dir, full_story_entry)
-
-        invalidate_library_cache()
-        return jsonify({
-            "success": True,
-            "chapters": rebuilt_chapters,
-            "full_story": full_story_entry,
-        })
+        result = _rebuild_library_all(job_id)
+        return jsonify({"success": True, **result})
+    except LibraryRebuildError as exc:
+        return jsonify({"success": False, "error": str(exc)}), exc.status
     except Exception as exc:
         logger.error("Failed to rebuild all outputs for %s: %s", job_id, exc, exc_info=True)
         return jsonify({"success": False, "error": "Failed to rebuild outputs"}), 500
-
 
 @app.route('/api/library/<job_id>/word-replacements', methods=['GET', 'PUT'])
 def library_job_word_replacements(job_id):

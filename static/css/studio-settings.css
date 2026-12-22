@@ -1097,3 +1097,10 @@
 #gemini-tts-optimize-status:empty {
     display: none;
 }
+
+
+.speech-install-row {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+}

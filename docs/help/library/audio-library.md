@@ -31,6 +31,20 @@ Click **Review chunks** on a chapter or Full story row (or **… → Review all 
 
 After regeneration, rebuild the affected chapter or all outputs. A previously compiled chapter does not update merely because one of its source chunks changed. Follow [Review and Regenerate Chunks](help:job-review).
 
+## Quality pass, preview and build speed
+
+At the top of chunk review:
+
+- **Check pronunciation** transcribes every passage on this computer and marks those whose words differ from the script with **Check words**.
+- **Start automatic quality pass** does the whole correction in one go: it checks pronunciation, regenerates each flagged passage once (up to 50; with a cloud voice each regeneration is one request), checks the new takes, and rebuilds the book. Passages still flagged afterwards are listed for you to listen to; a recognizer can mishear names, so not every flag is a real mistake.
+- **Preview first minute** builds about a minute of the first chapter with the book's current pause, loudness and speed settings, so you can hear a change before rebuilding.
+
+Each speaker's panel has **Speed when the book is built**: speeds that speaker up or down when chapters are built, without changing pitch and without regenerating. It is saved for this book only. If the voice was generated at a speed other than 1, **Undo voice speed** sets the value that cancels it.
+
+To rebuild several books at once, tick them in the Library list and choose **Rebuild selected**. They are rebuilt with the current settings for natural pauses, loudness, silence, format and speed changes (a book's own speaker speeds are kept). No audio is regenerated.
+
+The pronunciation check needs a one-time install: **Settings → Audio & generation → Pronunciation check → Install**.
+
 ## Use Library-specific alternate words
 
 The Generate-page Alternate Word Registry is temporary unless saved in a Project, but a Library item's **… → Alt words** list is stored with that item. Edit it before regenerating a recurring mispronunciation.
