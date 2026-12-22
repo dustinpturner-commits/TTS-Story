@@ -112,6 +112,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!input) continue;
                 if (input.type === 'checkbox') input.checked = Boolean(value); else input.value = value;
             }
+            for (const [id, key] of [['natural-pauses', 'natural_pauses'], ['chunk-leveling', 'chunk_leveling']]) {
+                const box = document.getElementById(id);
+                if (box && key in data.applied) box.checked = Boolean(data.applied[key]);
+            }
             const tagging = document.getElementById('llm-gemini-chunk-size');
             if (tagging && data.applied.llm_gemini_chunk_size) tagging.value = data.applied.llm_gemini_chunk_size;
             status.textContent = [`Saved: optimized for ${data.label}.`, ...(data.notes || [])].join(' ');

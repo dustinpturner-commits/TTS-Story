@@ -10,7 +10,8 @@ Every preset turns on the measures that cut requests, tokens and waiting:
 passage merging, moderate request size (long single requests have been
 reported to drift in voice), shared request pacing, pausing on a spent daily
 quota, reuse of earlier takes, and larger LLM tagging chunks so the tagging
-prompt is resent less often.
+prompt is resent less often. It also turns on natural pauses and loudness
+leveling when passages are joined.
 """
 from __future__ import annotations
 
@@ -58,6 +59,9 @@ def optimized_settings(tier: str) -> Dict[str, Any]:
         "gemini_tts_max_parallel": 1 if tier == "free" else (2 if tier == "tier1" else 4),
         "gemini_tts_audio_cache_mb": AUDIO_CACHE_MB,
         "llm_gemini_chunk_size": TAGGING_WORDS,
+        # Gemini returns passages with almost no silence and uneven loudness.
+        "natural_pauses": True,
+        "chunk_leveling": True,
     }
 
 

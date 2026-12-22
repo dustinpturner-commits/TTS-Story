@@ -323,6 +323,10 @@ DEFAULT_CONFIG = {
     "crossfade_duration": 0.1,
     "intro_silence_ms": 0,
     "inter_chunk_silence_ms": 0,
+    # Pause after each chunk sized from punctuation and speaker changes
+    # (replaces the fixed segment silence), and even out chunk loudness.
+    "natural_pauses": False,
+    "chunk_leveling": False,
     "pause_marker_three_seconds": 0.25,
     "pause_marker_six_seconds": 0.5,
     "gemini_api_key": "",
@@ -5606,6 +5610,8 @@ def _process_audio_job(job_data):
             inter_chunk_silence_ms=int(max(0, config.get('inter_chunk_silence_ms', 0) or 0)),
             bitrate_kbps=int(config.get('output_bitrate_kbps') or 0),
             acx_compliance=bool(config.get('acx_compliance', False)),
+            natural_pauses=_coerce_bool(config.get('natural_pauses', False)),
+            chunk_leveling=_coerce_bool(config.get('chunk_leveling', False)),
         )
         chapter_outputs = []
         full_story_entry = None
@@ -6715,6 +6721,8 @@ def _process_audio_job(job_data):
             "inter_chunk_silence_ms": int(max(0, config.get('inter_chunk_silence_ms', 0) or 0)),
             "output_bitrate_kbps": int(config.get('output_bitrate_kbps') or 0),
             "acx_compliance": bool(config.get('acx_compliance', False)),
+            "natural_pauses": _coerce_bool(config.get('natural_pauses', False)),
+            "chunk_leveling": _coerce_bool(config.get('chunk_leveling', False)),
             "word_replacements": word_replacements,
         }
         metadata = merge_generated_library_metadata(load_job_metadata(job_dir), metadata)
@@ -9934,6 +9942,8 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
         inter_chunk_silence_ms=int(max(0, merge_options.get("inter_chunk_silence_ms") or 0)),
         bitrate_kbps=int(merge_options.get("output_bitrate_kbps") or 0),
         acx_compliance=bool(merge_options.get("acx_compliance", False)),
+        natural_pauses=_coerce_bool(merge_options.get("natural_pauses", False)),
+        chunk_leveling=_coerce_bool(merge_options.get("chunk_leveling", False)),
     )
     job_dir = _job_dir_from_entry(job_id, job_entry)
 
@@ -10116,6 +10126,8 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
         "inter_chunk_silence_ms": int(max(0, merge_options.get("inter_chunk_silence_ms") or 0)),
         "output_bitrate_kbps": int(merge_options.get("output_bitrate_kbps") or 0),
         "acx_compliance": bool(merge_options.get("acx_compliance", False)),
+        "natural_pauses": _coerce_bool(merge_options.get("natural_pauses", False)),
+        "chunk_leveling": _coerce_bool(merge_options.get("chunk_leveling", False)),
         "word_replacements": (
             job_entry.get("word_replacements")
             or metadata.get("word_replacements")
@@ -11772,6 +11784,8 @@ def generate_audio():
             "inter_chunk_silence_ms": int(config.get('inter_chunk_silence_ms', 0) or 0),
             "output_bitrate_kbps": int(config.get('output_bitrate_kbps') or 0),
             "acx_compliance": bool(config.get('acx_compliance', False)),
+            "natural_pauses": _coerce_bool(config.get('natural_pauses', False)),
+            "chunk_leveling": _coerce_bool(config.get('chunk_leveling', False)),
         }
 
         job_dir_path = OUTPUT_DIR / job_id
@@ -13118,6 +13132,8 @@ def _build_review_merger(config_snapshot: Optional[Dict[str, Any]] = None) -> Au
         inter_chunk_silence_ms=int(max(0, config_snapshot.get("inter_chunk_silence_ms") or 0)),
         bitrate_kbps=int(config_snapshot.get("output_bitrate_kbps") or 0),
         acx_compliance=bool(config_snapshot.get("acx_compliance", False)),
+        natural_pauses=_coerce_bool(config_snapshot.get("natural_pauses", False)),
+        chunk_leveling=_coerce_bool(config_snapshot.get("chunk_leveling", False)),
     )
 
 
@@ -13136,6 +13152,8 @@ def _load_library_merge_options(
         "inter_chunk_silence_ms",
         "output_bitrate_kbps",
         "acx_compliance",
+        "natural_pauses",
+        "chunk_leveling",
     )
     resolved = dict(current)
     for option_name in option_names:

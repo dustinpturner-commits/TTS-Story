@@ -2356,6 +2356,10 @@ function applySettings(settings) {
     // Silence controls
     setElementValue('intro-silence', settings.intro_silence_ms ?? 0, 0);
     setElementValue('inter-silence', settings.inter_chunk_silence_ms ?? 0, 0);
+    for (const [id, key] of [['natural-pauses', 'natural_pauses'], ['chunk-leveling', 'chunk_leveling']]) {
+        const box = document.getElementById(id);
+        if (box) box.checked = Boolean(settings[key]);
+    }
     setElementValue('pause-marker-three-seconds', settings.pause_marker_three_seconds ?? 0.25, 0.25);
     setElementValue('pause-marker-six-seconds', settings.pause_marker_six_seconds ?? 0.5, 0.5);
 
@@ -3023,6 +3027,8 @@ async function saveSettings() {
         crossfade_duration: parseFloat(document.getElementById('crossfade').value),
         intro_silence_ms: parseSilenceInput('intro-silence'),
         inter_chunk_silence_ms: parseSilenceInput('inter-silence'),
+        natural_pauses: Boolean(document.getElementById('natural-pauses')?.checked),
+        chunk_leveling: Boolean(document.getElementById('chunk-leveling')?.checked),
         pause_marker_three_seconds: parseClampedFloat('pause-marker-three-seconds', 0.25, 0, 30),
         pause_marker_six_seconds: parseClampedFloat('pause-marker-six-seconds', 0.5, 0, 30),
         replicate_max_parallel: Math.min(8, Math.max(1, parseInt(
@@ -3359,6 +3365,8 @@ async function resetSettings() {
         crossfade_duration: 0.1,
         intro_silence_ms: 0,
         inter_chunk_silence_ms: 0,
+        natural_pauses: false,
+        chunk_leveling: false,
         pause_marker_three_seconds: 0.25,
         pause_marker_six_seconds: 0.5,
         replicate_max_parallel: 3,

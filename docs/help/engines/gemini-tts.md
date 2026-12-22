@@ -58,6 +58,7 @@ Pick your tier (Free, Tier 1 or Tier 2 or higher; AI Studio → Rate limit shows
 | Parallel requests | 1 | 2 | 4 |
 | Reuse earlier takes | 2,048 MB | 2,048 MB | 2,048 MB |
 | LLM tagging chunk size | 1,500 words | 1,500 words | 1,500 words |
+| Natural pauses and even loudness (all engines) | On | On | On |
 
 The limits are Google's published numbers for the 3.8 TTS models as of December 2026. If your project shows different numbers, adjust them or rely on **Learn limits from Google**. The tagging chunk size matters because the tagging instructions are sent again with every chunk: larger chunks send them less often. The settings apply to jobs created afterwards. You can still change any of them by hand.
 

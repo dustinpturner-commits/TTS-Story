@@ -37,6 +37,10 @@ LLM preparation chunking is separate and is configured under **Text prep (LLM)**
 
 **Segment silence** (ms) inserts the configured silence between synthesized chunks during output assembly. It applies at chunk joins, so test a short chapter before using a large value. For a correction needed at only one boundary, use that chunk's leading or trailing silence in Library review and rebuild the affected outputs.
 
+**Natural pauses between passages** replaces Segment silence with a pause sized from each join: about 0.2 seconds when the sentence continues into the next passage (a dialogue line followed by "said Tuppence"), 0.45 seconds after a sentence by the same speaker, and 0.55 seconds when a different speaker follows a full stop. Pause markers keep their own length. Cloud voices such as Gemini return passages with almost no silence at either end, so without this or Segment silence, passages run into each other.
+
+**Even out passage loudness** measures each passage's speech level and moves it most of the way to a common level before joining (within 12 dB, and never past −1 dBFS peaks). Without it, each passage keeps the loudness the voice engine produced, which can differ by 10 dB or more between characters. Both options apply when outputs are built, so **Rebuild** in the Library applies them to an existing job without generating any audio again.
+
 ## Pause markers
 
 **\*\*\* pause** (default 0.25 s) and **\*\*\*\*\*\* pause** (default 0.5 s) set the digital silence inserted for `***` and `******` markers in the manuscript.

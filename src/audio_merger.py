@@ -103,6 +103,8 @@ class AudioMerger:
         inter_chunk_silence_ms: int = 0,
         bitrate_kbps: Optional[int] = None,
         acx_compliance: bool = False,
+        natural_pauses: bool = False,
+        chunk_leveling: bool = False,
     ):
         """
         Initialize audio merger
@@ -114,11 +116,18 @@ class AudioMerger:
             acx_compliance: When True, enforce ACX audiobook standards:
                 MP3 192kbps CBR, 44100Hz, loudnorm to -19dB integrated
                 loudness (within ACX -23 to -18dB range), -3dBTP peak limit
+            natural_pauses: Insert a pause after each chunk sized from the
+                punctuation and speaker at the join (replaces the fixed
+                segment silence between chunks).
+            chunk_leveling: Bring each WAV chunk's speech to a similar level
+                before joining (see src/speech_layout.py).
         """
         self.crossfade_ms = crossfade_ms
         self.intro_silence_ms = max(0, intro_silence_ms)
         self.inter_chunk_silence_ms = max(0, inter_chunk_silence_ms)
         self.acx_compliance = bool(acx_compliance)
+        self.natural_pauses = bool(natural_pauses)
+        self.chunk_leveling = bool(chunk_leveling)
         self.bitrate_kbps = None
         if bitrate_kbps:
             self.bitrate_kbps = max(32, min(int(bitrate_kbps), 512))
@@ -186,7 +195,42 @@ class AudioMerger:
             return str(silence_path)
 
         intro_silence = _make_silence_wav(self.intro_silence_ms, "intro")
-        segment_silence = _make_silence_wav(self.inter_chunk_silence_ms, "segment")
+        all_wav = all(str(f).lower().endswith(".wav") for f in input_files)
+        layout = all_wav and (self.natural_pauses or self.chunk_leveling)
+        segment_silence = None if layout and self.natural_pauses else _make_silence_wav(self.inter_chunk_silence_ms, "segment")
+        leveled_dir = output_path.parent / f".{output_path.stem}.leveled"
+
+        if layout:
+            from . import speech_layout
+
+            sources = list(input_files)
+            if self.chunk_leveling:
+                gains = []
+                leveled = []
+                for index, source in enumerate(sources):
+                    path, gain = speech_layout.level_file(source, leveled_dir / f"{index:06d}.wav")
+                    leveled.append(path)
+                    gains.append(gain)
+                adjusted = [g for g in gains if g]
+                if adjusted:
+                    logging.info("Leveled %d of %d chunks (gain %.1f to %.1f dB)",
+                                 len(adjusted), len(gains), min(adjusted), max(adjusted))
+            else:
+                leveled = sources
+            pauses = speech_layout.plan_pauses(sources, self.natural_pauses)
+            silence_cache = {}
+            planned: List[str] = []
+            for index, path in enumerate(leveled):
+                planned.append(path)
+                pause = pauses[index] if self.natural_pauses else 0
+                if pause:
+                    if pause not in silence_cache:
+                        silence_cache[pause] = _make_silence_wav(pause, "pause")
+                    planned.append(silence_cache[pause])
+                elif not self.natural_pauses and segment_silence and index < len(leveled) - 1:
+                    planned.append(segment_silence)
+            expanded_files = planned
+            segment_silence = None
 
         if intro_silence:
             expanded_files = [intro_silence] + expanded_files
@@ -223,6 +267,9 @@ class AudioMerger:
                         os.remove(silence_path)
                 except Exception:
                     pass
+            if leveled_dir.exists():
+                import shutil
+                shutil.rmtree(leveled_dir, ignore_errors=True)
 
     def _merge_with_ffmpeg(
         self,
