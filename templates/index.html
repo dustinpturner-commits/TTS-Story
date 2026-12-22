@@ -2404,7 +2404,7 @@
                                 <div class="form-group">
                                     <label for="crossfade">Crossfade</label>
                                     <div class="input-unit"><input type="number" id="crossfade" value="0.1" min="0" max="1" step="0.05"><span>sec</span></div>
-                                    <small>Smooth transitions between chunks.</small>
+                                    <small>Currently not applied: chunks are joined end to end. Use Natural pauses or Segment silence to space them.</small>
                                 </div>
                                 <div class="form-group">
                                     <label for="intro-silence">Intro silence</label>
@@ -2423,6 +2423,11 @@
                                 <div class="form-group settings-field-wide">
                                     <label class="checkbox-label"><input type="checkbox" id="chunk-leveling"> Even out passage loudness</label>
                                     <small>Brings every passage close to the same speech level before joining, so one character isn&rsquo;t much louder than the narrator. Keeps a little of the original difference, so whispers stay quieter.</small>
+                                </div>
+                                <div class="form-group settings-field-wide">
+                                    <label for="speaker-tempo">Speed changes when joining</label>
+                                    <input type="text" id="speaker-tempo" placeholder="narrator=1.03, tuppence-female=0.98">
+                                    <small>Speeds a speaker&rsquo;s passages up (above 1) or down when chapters are built, without changing pitch, so finished audio can be adjusted by rebuilding instead of regenerating. Speaker names as used in your tags; 0.5&ndash;2.0.</small>
                                 </div>
                                 <div class="form-group">
                                     <label for="pause-marker-three-seconds">*** pause</label>

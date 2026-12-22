@@ -2167,3 +2167,22 @@
         animation: none;
     }
 }
+
+/* Pronunciation check bar in chunk review */
+#chunk-review-modal .speech-check-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+    margin-bottom: 12px;
+    font-size: 13px;
+}
+
+#chunk-review-modal .speech-check-hint {
+    flex: 1 1 280px;
+    color: var(--st-text-3, inherit);
+}
+
+#chunk-review-modal .speech-check-status:empty {
+    display: none;
+}

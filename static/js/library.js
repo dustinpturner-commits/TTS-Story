@@ -2277,6 +2277,48 @@ function closeChunkReviewModal() {
     syncLibraryReviewRowButtons();
 }
 
+function speechCheckStatusText(state) {
+    const summary = state.summary || {};
+    if (state.running) {
+        return state.total ? `Checking ${state.done || 0} of ${state.total}…` : 'Loading the speech model (the first run downloads it)…';
+    }
+    if (state.error) return `Check failed: ${state.error}`;
+    if (!summary.checked) return '';
+    const flagged = (summary.mismatch || 0) + (summary.error || 0);
+    return flagged
+        ? `${summary.checked} passages checked · ${flagged} flagged "Check words"`
+        : `${summary.checked} passages checked · no word differences found`;
+}
+
+async function runSpeechCheck(jobId, start) {
+    const status = document.getElementById('speech-check-status');
+    const button = document.getElementById('speech-check-run');
+    try {
+        const response = await fetch(`/api/library/${jobId}/speech-check`, {method: start ? 'POST' : 'GET'});
+        const state = await response.json();
+        if (!response.ok || !state.success) {
+            if (status) status.textContent = state.error || 'Pronunciation check unavailable.';
+            return;
+        }
+        if (status) status.textContent = speechCheckStatusText(state);
+        if (button) button.disabled = Boolean(state.running) || state.available === false;
+        if (state.available === false && status && !status.textContent) {
+            status.textContent = 'Needs the faster-whisper package in TTS-Story\'s environment.';
+        }
+        if (state.running && chunkReviewModalJobId === jobId) {
+            setTimeout(() => runSpeechCheck(jobId, false), 3000);
+        } else if (start === false && state.summary && state.summary.checked && chunkReviewModalJobId === jobId
+                   && status && status.dataset.wasRunning === '1') {
+            status.dataset.wasRunning = '';
+            restoreToReview(jobId);  // reload to show the flags
+            return;
+        }
+        if (status) status.dataset.wasRunning = state.running ? '1' : '';
+    } catch (error) {
+        if (status) status.textContent = 'Could not reach TTS-Story.';
+    }
+}
+
 function renderChunkReviewModal(data) {
     const body = document.getElementById('chunk-review-modal-body');
     if (!body) return;
@@ -2563,6 +2605,11 @@ function renderChunkReviewModal(data) {
             </div>
             <div id="library-regen-progress-statuses" class="library-regen-progress-statuses"></div>
         </section>
+        <div class="speech-check-bar">
+            <span class="speech-check-hint">Transcribe every passage on this computer and flag any whose words differ from the script (e.g. "Golf" for "Gold").</span>
+            <span id="speech-check-status" class="speech-check-status" role="status"></span>
+            <button class="btn btn-sm btn-secondary" id="speech-check-run" type="button">Check pronunciation</button>
+        </div>
         <div class="bulk-speaker-section">
             <div class="bulk-speaker-header">
                 <span class="bulk-speaker-hint">Regenerate every chunk of a speaker with a new voice</span>
@@ -2603,6 +2650,8 @@ function renderChunkReviewModal(data) {
     wireChapterRebuildEvents(jobId);
     wireChapterReviewRebuildEvent(jobId, data.review_chapter_index);
     wireBatchRebuildEvents(jobId, chunks, engine);
+    document.getElementById('speech-check-run')?.addEventListener('click', () => runSpeechCheck(jobId, true));
+    runSpeechCheck(jobId, false);
 }
 
 function wireChapterReviewRebuildEvent(jobId, chapterIndex) {
@@ -2810,6 +2859,11 @@ function renderLibraryChunkRow(jobId, chunk, engine, idx) {
         statusBadge = '<span class="review-chip warning">Rendering</span>';
     } else if (regenStatus === 'failed') {
         statusBadge = '<span class="review-chip error">Failed</span>';
+    }
+    const check = chunk.speech_check;
+    if (!regenStatus && check && check.status === 'mismatch') {
+        const heard = (check.differences || []).map((d) => `"${d.expected || '—'}" heard as "${d.heard || '—'}"`).join('; ');
+        statusBadge = `<span class="review-chip error" title="${libraryEscapeAttr(`Heard: ${check.heard || ''}`)}">Check words: ${escapeHtml(heard)}</span>`;
     }
 
     // Speaker label, colored like the rest of the app (production speaker order)

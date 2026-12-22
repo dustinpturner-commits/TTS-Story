@@ -2360,6 +2360,12 @@ function applySettings(settings) {
         const box = document.getElementById(id);
         if (box) box.checked = Boolean(settings[key]);
     }
+    const tempoInput = document.getElementById('speaker-tempo');
+    if (tempoInput) {
+        const tempo = settings.speaker_tempo;
+        tempoInput.value = tempo && typeof tempo === 'object'
+            ? Object.entries(tempo).map(([k, v]) => `${k}=${v}`).join(', ') : (tempo || '');
+    }
     setElementValue('pause-marker-three-seconds', settings.pause_marker_three_seconds ?? 0.25, 0.25);
     setElementValue('pause-marker-six-seconds', settings.pause_marker_six_seconds ?? 0.5, 0.5);
 
@@ -3029,6 +3035,7 @@ async function saveSettings() {
         inter_chunk_silence_ms: parseSilenceInput('inter-silence'),
         natural_pauses: Boolean(document.getElementById('natural-pauses')?.checked),
         chunk_leveling: Boolean(document.getElementById('chunk-leveling')?.checked),
+        speaker_tempo: (document.getElementById('speaker-tempo')?.value || '').trim(),
         pause_marker_three_seconds: parseClampedFloat('pause-marker-three-seconds', 0.25, 0, 30),
         pause_marker_six_seconds: parseClampedFloat('pause-marker-six-seconds', 0.5, 0, 30),
         replicate_max_parallel: Math.min(8, Math.max(1, parseInt(
@@ -3367,6 +3374,7 @@ async function resetSettings() {
         inter_chunk_silence_ms: 0,
         natural_pauses: false,
         chunk_leveling: false,
+        speaker_tempo: '',
         pause_marker_three_seconds: 0.25,
         pause_marker_six_seconds: 0.5,
         replicate_max_parallel: 3,

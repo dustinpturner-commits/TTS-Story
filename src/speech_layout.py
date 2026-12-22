@@ -153,22 +153,66 @@ def plan_pauses(files: List[str], natural_pauses: bool) -> List[int]:
     return pauses + [0]
 
 
-def level_file(source: str, destination: Path) -> Tuple[str, float]:
-    """Write a leveled copy of a WAV chunk; return (path to use, gain applied)."""
+def parse_speaker_tempo(value) -> Dict[str, float]:
+    """Read per-speaker speed changes from a dict or "narrator=1.03, cress=0.98" text."""
+    pairs = value.items() if isinstance(value, dict) else (
+        item.split("=", 1) for item in str(value or "").replace(";", ",").split(",") if "=" in item)
+    result = {}
+    for speaker, factor in pairs:
+        try:
+            factor = float(factor)
+        except (TypeError, ValueError):
+            continue
+        speaker = str(speaker).strip()
+        if speaker and 0.5 <= factor <= 2.0 and abs(factor - 1.0) >= 0.005:
+            result[speaker] = factor
+    return result
+
+
+def _change_tempo(source: str, destination: Path, factor: float) -> bool:
+    """Speed speech up or down without changing pitch (ffmpeg atempo)."""
+    import subprocess
+    from .audio_merger import _find_ffmpeg
+
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        logger.warning("ffmpeg not found; speed change skipped for %s", source)
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+                             "-filter:a", f"atempo={factor:.4f}", "-c:a", "pcm_s16le", str(destination)],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        logger.warning("Speed change failed for %s: %s", source, result.stderr.strip()[:200])
+        return False
+    return True
+
+
+def level_file(source: str, destination: Path, *, leveling: bool = True, tempo: float = 1.0) -> Tuple[str, float]:
+    """Write a leveled and/or re-timed copy of a WAV chunk; return (path to use, gain applied)."""
     import soundfile as sf
 
     if Path(source).name.startswith("pause_chunk_"):
         return source, 0.0
-    try:
-        data, sample_rate = sf.read(source, dtype="float32", always_2d=False)
-        info = sf.info(source)
-    except Exception as exc:  # Unreadable here: use it unchanged.
-        logger.warning("Leveling skipped for %s: %s", source, exc)
-        return source, 0.0
-    gain = leveling_gain_db(data, sample_rate)
-    if abs(gain) < 0.1:
-        return source, 0.0
-    scaled = np.clip(data * (10 ** (gain / 20)), -1.0, 1.0)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(destination), scaled, sample_rate, subtype=info.subtype or "PCM_16")
-    return str(destination), gain
+    current, gain = source, 0.0
+    if leveling:
+        try:
+            data, sample_rate = sf.read(source, dtype="float32", always_2d=False)
+            info = sf.info(source)
+        except Exception as exc:  # Unreadable here: use it unchanged.
+            logger.warning("Leveling skipped for %s: %s", source, exc)
+            data = None
+        if data is not None:
+            gain = leveling_gain_db(data, sample_rate)
+            if abs(gain) >= 0.1:
+                scaled = np.clip(data * (10 ** (gain / 20)), -1.0, 1.0)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                sf.write(str(destination), scaled, sample_rate, subtype=info.subtype or "PCM_16")
+                current = str(destination)
+            else:
+                gain = 0.0
+    if abs(tempo - 1.0) >= 0.005:
+        timed = destination.with_name(destination.stem + ".tempo.wav")
+        if _change_tempo(current, timed, tempo):
+            current = str(timed)
+    return current, gain

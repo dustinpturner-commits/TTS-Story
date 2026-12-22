@@ -189,10 +189,29 @@ class OpenAITTSEngine(TtsEngineBase):
                 try:
                     while pending:
                         completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                        failure = None
                         for future in completed:
                             pending.pop(future)
-                            order, path = future.result()
-                            results[order] = path
+                            try:
+                                order, path = future.result()
+                                results[order] = path
+                            except Exception as exc:
+                                failure = failure or exc
+                        if failure is not None:
+                            # Requests already sent are paid for: let them
+                            # finish and hand over every chunk that is in
+                            # order, so a resume does not request them again.
+                            for future in list(pending):
+                                try:
+                                    order, path = future.result()
+                                    results[order] = path
+                                except Exception:
+                                    pass
+                            pending.clear()
+                            while next_callback in results:
+                                self._notify(items[next_callback], results[next_callback], progress_cb, chunk_cb)
+                                next_callback += 1
+                            raise failure
                         while next_callback in results:
                             self._notify(items[next_callback], results[next_callback], progress_cb, chunk_cb)
                             next_callback += 1

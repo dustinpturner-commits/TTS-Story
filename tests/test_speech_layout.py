@@ -120,3 +120,86 @@ def test_settings_flow_to_mergers_and_library_rebuild(monkeypatch, tmp_path):
     assert options['natural_pauses'] is True  # older jobs pick up the current setting on rebuild
     from src.gemini_tts_profiles import optimized_settings
     assert optimized_settings('tier1')['natural_pauses'] and optimized_settings('free')['chunk_leveling']
+
+
+def test_jobs_db_uses_wal_and_longer_timeout(monkeypatch, tmp_path):
+    import app as app_module
+    monkeypatch.setattr(app_module, 'JOBS_DB_PATH', tmp_path / 'jobs.db')
+    app_module._init_jobs_db()
+    conn = app_module._get_jobs_db_connection()
+    assert conn.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal'
+    assert app_module.JOBS_DB_TIMEOUT_SECONDS >= 30
+
+
+def test_outcome_persistence_failure_does_not_mask_error(monkeypatch):
+    import sqlite3
+    import app as app_module
+    calls = []
+
+    def locked(*args, **kwargs):
+        calls.append(1)
+        raise sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(app_module, '_persist_job_state', locked)
+    monkeypatch.setattr(app_module, '_persist_chunks_metadata', lambda *a: None)
+    monkeypatch.setattr(app_module.time, 'sleep', lambda s: None)
+    app_module._persist_job_outcome('j', None)  # logs, does not raise
+    assert len(calls) == 3
+
+
+def test_restart_does_not_mark_partial_chapter_job_completed(monkeypatch, tmp_path):
+    import app as app_module
+    job_dir = tmp_path / 'job'
+    (job_dir / 'chapter_01').mkdir(parents=True)
+    (job_dir / 'chapter_01' / 'Chapter-1.mp3').write_bytes(b'x')
+    entries = {
+        'partial': {'status': 'processing', 'job_dir': str(job_dir), 'total_chunks': 351, 'processed_chunks': 120,
+                    'last_completed_chunk_index': 119},
+        'done': {'status': 'processing', 'job_dir': str(job_dir), 'total_chunks': 10, 'processed_chunks': 10},
+    }
+    monkeypatch.setattr(app_module, '_load_jobs_from_db', lambda: {k: dict(v) for k, v in entries.items()})
+    monkeypatch.setattr(app_module, '_persist_job_state', lambda *a, **k: None)
+    monkeypatch.setattr(app_module, 'jobs', {})
+    app_module._restore_jobs_from_db()
+    assert app_module.jobs['partial']['status'] == 'interrupted'
+    assert app_module.jobs['partial']['resume_from_chunk_index'] == 120
+    assert app_module.jobs['done']['status'] == 'completed'
+
+
+def test_parallel_failure_keeps_chunks_already_finished(tmp_path):
+    import time as _time
+    from unittest.mock import Mock
+    from src.engines.openai_tts_engine import OpenAITTSEngine
+    engine = OpenAITTSEngine.__new__(OpenAITTSEngine)
+    engine.name, engine.max_parallel = 'x', 2
+    engine._work_items = lambda segments, voices: [
+        {'order_index': i, 'text': t, 'assignment': None, 'speaker': 'n', 'segment_index': 0, 'chunk_index': i}
+        for i, t in enumerate(['a', 'b', 'fail', 'd'])]
+
+    def synth(text, assignment, fallback_speed):
+        if text == 'fail':
+            raise RuntimeError('boom')
+        if text == 'b':
+            _time.sleep(0.2)  # still in flight when 'fail' errors
+        return b'RIFF'
+    engine._synthesize = synth
+    seen = []
+    with pytest.raises(RuntimeError):
+        engine.generate_batch([], {}, tmp_path, chunk_cb=lambda i, meta, path: seen.append(meta['order_index']),
+                              parallel_workers=2)
+    assert seen == [0, 1]
+
+
+def test_speaker_tempo_parsing():
+    assert speech_layout.parse_speaker_tempo('narrator=1.03, cress=0.98; bad=x, huge=5, same=1') == {
+        'narrator': 1.03, 'cress': 0.98}
+    assert speech_layout.parse_speaker_tempo({'narrator': '1.0309'}) == {'narrator': 1.0309}
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg'), reason='ffmpeg required')
+def test_merge_speeds_up_only_the_named_speaker(tmp_path):
+    files = write_job(tmp_path, [('narrator', 'One two three.', -20, 2.0), ('cress', 'Four.', -20, 1.0)])
+    out = tmp_path / 'tempo.wav'
+    AudioMerger(speaker_tempo='narrator=1.25').merge_wav_files(files, str(out), format='wav', cleanup_chunks=False)
+    data, sr = sf.read(out)
+    assert abs(len(data) / sr - (2.0 / 1.25 + 1.0)) < 0.05
+    assert all(Path(f).exists() for f in files)

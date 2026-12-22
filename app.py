@@ -170,6 +170,7 @@ from src.engines.gemini_tts_engine import GeminiTTSEngine, GEMINI_TTS_MODELS, GE
 from src.engines.gemini_tts_engine import GeminiTemporaryError, GeminiVoiceLibrary, is_gemini_voice
 from src.engines.gemini_quota import GeminiQuotaExhausted
 from src.gemini_tts_profiles import TIER_LABELS, optimization_notes, optimized_settings
+from src import speech_check
 from src.breeze_productions import BreezeProductions, ProductionError
 from src.localai_tts_client import LocalAITTSDiscoveryError, discover_localai_tts_catalog
 from src.localai_voice_profiles import (
@@ -327,6 +328,11 @@ DEFAULT_CONFIG = {
     # (replaces the fixed segment silence), and even out chunk loudness.
     "natural_pauses": False,
     "chunk_leveling": False,
+    # Local speech recognition model for the Library pronunciation check.
+    "speech_check_model": "distil-large-v3",
+    # Speed changes per speaker applied when passages are joined (pitch kept),
+    # e.g. "narrator=1.03"; adjusts finished audio without regenerating.
+    "speaker_tempo": "",
     "pause_marker_three_seconds": 0.25,
     "pause_marker_six_seconds": 0.5,
     "gemini_api_key": "",
@@ -2324,14 +2330,24 @@ def invalidate_library_cache():
         _LIBRARY_INDEX_STATE["generation"] += 1
 
 
+JOBS_DB_TIMEOUT_SECONDS = 30.0
+
+
 def _get_jobs_db_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(JOBS_DB_PATH)
+    # Wait up to 30 s for another writer instead of SQLite's default 5 s.
+    conn = sqlite3.connect(JOBS_DB_PATH, timeout=JOBS_DB_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def _init_jobs_db() -> None:
     with _get_jobs_db_connection() as conn:
+        # Write-ahead logging lets readers (the queue page) and a writer work
+        # at the same time, so a save is not refused as "database is locked".
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.DatabaseError as exc:
+            logger.warning("Could not enable WAL for the jobs database: %s", exc)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS jobs (
@@ -2692,6 +2708,27 @@ def _build_job_data_from_entry(job_id: str, job_entry: Dict[str, Any]) -> Dict[s
     }
 
 
+def _persist_job_outcome(job_id: str, job_dir: Any, attempts: int = 3) -> None:
+    """Save a job's final state from an error/pause handler without masking the cause.
+
+    A failed save is retried, then logged: it must not replace the error,
+    pause or cancellation being recorded.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            _persist_job_state(job_id, force=True)
+            break
+        except sqlite3.OperationalError as exc:
+            if attempt == attempts:
+                logger.error("Job %s: could not save job state after %d attempts: %s", job_id, attempts, exc)
+            else:
+                time.sleep(2 * attempt)
+    try:
+        _persist_chunks_metadata(job_id, job_dir)
+    except Exception as exc:
+        logger.error("Job %s: could not save chunk metadata: %s", job_id, exc)
+
+
 def _restore_jobs_from_db() -> None:
     loaded = _load_jobs_from_db()
     with queue_lock:
@@ -2708,7 +2745,14 @@ def _restore_jobs_from_db() -> None:
                         _jdir = Path(job_dir_str)
                         # Completed jobs have output.mp3/wav or chapter subdirs with audio
                         _audio_exts = {".mp3", ".wav", ".flac", ".ogg", ".m4a"}
-                        if any(f.suffix in _audio_exts for f in _jdir.glob("output*")):
+                        # A chapter's audio exists as soon as that chapter is
+                        # merged; only trust it when every chunk was generated.
+                        _total = int(job_entry.get("total_chunks") or 0)
+                        _done = int(job_entry.get("processed_chunks") or 0)
+                        _unfinished = bool(_total and _done < _total)
+                        if _unfinished:
+                            pass
+                        elif any(f.suffix in _audio_exts for f in _jdir.glob("output*")):
                             _actually_completed = True
                         elif any(f.suffix in _audio_exts for f in _jdir.rglob("chapter_*/*")):
                             _actually_completed = True
@@ -5612,6 +5656,7 @@ def _process_audio_job(job_data):
             acx_compliance=bool(config.get('acx_compliance', False)),
             natural_pauses=_coerce_bool(config.get('natural_pauses', False)),
             chunk_leveling=_coerce_bool(config.get('chunk_leveling', False)),
+            speaker_tempo=config.get('speaker_tempo') or {},
         )
         chapter_outputs = []
         full_story_entry = None
@@ -6723,6 +6768,7 @@ def _process_audio_job(job_data):
             "acx_compliance": bool(config.get('acx_compliance', False)),
             "natural_pauses": _coerce_bool(config.get('natural_pauses', False)),
             "chunk_leveling": _coerce_bool(config.get('chunk_leveling', False)),
+            "speaker_tempo": config.get('speaker_tempo') or "",
             "word_replacements": word_replacements,
         }
         metadata = merge_generated_library_metadata(load_job_metadata(job_dir), metadata)
@@ -6807,8 +6853,7 @@ def _process_audio_job(job_data):
                 job_entry['timing_metrics'] = timing.snapshot()
                 job_entry['eta_seconds'] = None
                 job_entry['last_update'] = datetime.now().isoformat()
-        _persist_job_state(job_id, force=True)
-        _persist_chunks_metadata(job_id, job_dir)
+        _persist_job_outcome(job_id, job_dir)
         return
     except (GeminiQuotaExhausted, GeminiTemporaryError) as exc:
         # Not a failure: the provider's daily allowance is spent, or it is
@@ -6842,8 +6887,7 @@ def _process_audio_job(job_data):
                 if processed_chunks > 0:
                     job_entry['last_completed_chunk_index'] = processed_chunks - 1
                 job_entry['resume_from_chunk_index'] = processed_chunks
-        _persist_job_state(job_id, force=True)
-        _persist_chunks_metadata(job_id, job_dir)
+        _persist_job_outcome(job_id, job_dir)
         return
     except JobCancelled:
         logger.info(f"Job {job_id} cancelled – halting synthesis")
@@ -6857,8 +6901,7 @@ def _process_audio_job(job_data):
                     job_entry['timing_metrics'] = timing.snapshot()
                 job_entry['eta_seconds'] = None
                 job_entry['last_update'] = datetime.now().isoformat()
-        _persist_job_state(job_id, force=True)
-        _persist_chunks_metadata(job_id, job_dir)
+        _persist_job_outcome(job_id, job_dir)
         return
     except Exception as e:
         logger.error(f"Error in job {job_id}: {e}", exc_info=True)
@@ -6874,8 +6917,7 @@ def _process_audio_job(job_data):
             if processed_chunks > 0:
                 job_entry['last_completed_chunk_index'] = processed_chunks - 1
                 job_entry['resume_from_chunk_index'] = processed_chunks
-        _persist_job_state(job_id, force=True)
-        _persist_chunks_metadata(job_id, job_dir)
+        _persist_job_outcome(job_id, job_dir)
         raise
     finally:
         cancel_flags.pop(job_id, None)
@@ -9944,6 +9986,7 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
         acx_compliance=bool(merge_options.get("acx_compliance", False)),
         natural_pauses=_coerce_bool(merge_options.get("natural_pauses", False)),
         chunk_leveling=_coerce_bool(merge_options.get("chunk_leveling", False)),
+        speaker_tempo=merge_options.get("speaker_tempo") or {},
     )
     job_dir = _job_dir_from_entry(job_id, job_entry)
 
@@ -10128,6 +10171,7 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
         "acx_compliance": bool(merge_options.get("acx_compliance", False)),
         "natural_pauses": _coerce_bool(merge_options.get("natural_pauses", False)),
         "chunk_leveling": _coerce_bool(merge_options.get("chunk_leveling", False)),
+        "speaker_tempo": merge_options.get("speaker_tempo") or "",
         "word_replacements": (
             job_entry.get("word_replacements")
             or metadata.get("word_replacements")
@@ -11786,6 +11830,7 @@ def generate_audio():
             "acx_compliance": bool(config.get('acx_compliance', False)),
             "natural_pauses": _coerce_bool(config.get('natural_pauses', False)),
             "chunk_leveling": _coerce_bool(config.get('chunk_leveling', False)),
+            "speaker_tempo": config.get('speaker_tempo') or "",
         }
 
         job_dir_path = OUTPUT_DIR / job_id
@@ -13035,6 +13080,61 @@ def restore_library_item_to_review(job_id):
         return jsonify({"success": False, "error": "Failed to restore item to review mode"}), 500
 
 
+_speech_check_state: Dict[str, Dict[str, Any]] = {}
+_speech_check_lock = threading.Lock()
+
+
+def _speech_check_status(job_id: str, job_dir: Path) -> Dict[str, Any]:
+    with _speech_check_lock:
+        state = dict(_speech_check_state.get(job_id) or {})
+    summary = {}
+    try:
+        meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
+        summary = speech_check.summarize(speech_check.load_results(job_dir), meta.get("chunks") or [], job_dir)
+    except (OSError, ValueError):
+        pass
+    return {"success": True, "available": speech_check.Transcriber.available(), **state, "summary": summary}
+
+
+@app.route('/api/library/<job_id>/speech-check', methods=['GET', 'POST'])
+def library_speech_check(job_id):
+    """Start (POST) or report (GET) the local pronunciation check for a job."""
+    job_dir = OUTPUT_DIR / job_id
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id or "") or not (job_dir / "chunks_metadata.json").exists():
+        return jsonify({"success": False, "error": "No chunk data available for this item"}), 404
+    if request.method == 'GET':
+        return jsonify(_speech_check_status(job_id, job_dir))
+    if not speech_check.Transcriber.available():
+        return jsonify({"success": False, "error": (
+            "The pronunciation check needs the faster-whisper package. Install it in TTS-Story's "
+            "environment (pip install faster-whisper) and restart.")}), 400
+    with _speech_check_lock:
+        state = _speech_check_state.get(job_id) or {}
+        if state.get("running"):
+            return jsonify(_speech_check_status(job_id, job_dir))
+        _speech_check_state[job_id] = {"running": True, "done": 0, "total": None, "error": None,
+                                       "started_at": datetime.now().isoformat()}
+    model = str(load_config().get("speech_check_model") or speech_check.DEFAULT_MODEL)
+
+    def progress(done, total):
+        with _speech_check_lock:
+            _speech_check_state[job_id].update(done=done, total=total)
+
+    def run():
+        try:
+            speech_check.check_job(job_dir, speech_check.Transcriber(model), progress=progress)
+        except Exception as exc:
+            logger.error("Speech check failed for %s: %s", job_id, exc, exc_info=True)
+            with _speech_check_lock:
+                _speech_check_state[job_id]["error"] = str(exc)[:300]
+        finally:
+            with _speech_check_lock:
+                _speech_check_state[job_id]["running"] = False
+
+    threading.Thread(target=run, name=f"speech-check-{job_id[:8]}", daemon=True).start()
+    return jsonify(_speech_check_status(job_id, job_dir))
+
+
 @app.route('/api/library/<job_id>/chunks', methods=['GET'])
 def get_library_item_chunks(job_id):
     """Get chunk metadata for a library item."""
@@ -13052,6 +13152,7 @@ def get_library_item_chunks(job_id):
 
         chunks = chunks_meta.get("chunks") or []
         chunks.sort(key=lambda c: c.get("order_index") if c.get("order_index") is not None else float('inf'))
+        speech_results = speech_check.load_results(job_dir)
         for chunk in chunks:
             saved_strength = (jobs.get(job_id, {}).get("config_snapshot") or {}).get(
                 "index_tts_emotion_strength", chunks_meta.get("index_tts_emotion_strength", 0.6))
@@ -13059,6 +13160,9 @@ def get_library_item_chunks(job_id):
             rel_file = chunk.get("relative_file")
             if rel_file:
                 chunk["file_url"] = f"/static/audio/{job_id}/{rel_file}"
+            checked = speech_check.current_result(speech_results, chunk, job_dir)
+            if checked:
+                chunk["speech_check"] = {k: v for k, v in checked.items() if k != "fingerprint"}
 
         # Load chapter information from review_manifest if available
         chapters = []
@@ -13134,6 +13238,7 @@ def _build_review_merger(config_snapshot: Optional[Dict[str, Any]] = None) -> Au
         acx_compliance=bool(config_snapshot.get("acx_compliance", False)),
         natural_pauses=_coerce_bool(config_snapshot.get("natural_pauses", False)),
         chunk_leveling=_coerce_bool(config_snapshot.get("chunk_leveling", False)),
+        speaker_tempo=config_snapshot.get("speaker_tempo") or {},
     )
 
 
@@ -13154,6 +13259,7 @@ def _load_library_merge_options(
         "acx_compliance",
         "natural_pauses",
         "chunk_leveling",
+        "speaker_tempo",
     )
     resolved = dict(current)
     for option_name in option_names:

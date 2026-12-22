@@ -105,6 +105,7 @@ class AudioMerger:
         acx_compliance: bool = False,
         natural_pauses: bool = False,
         chunk_leveling: bool = False,
+        speaker_tempo: Optional[Dict[str, float]] = None,
     ):
         """
         Initialize audio merger
@@ -121,6 +122,8 @@ class AudioMerger:
                 segment silence between chunks).
             chunk_leveling: Bring each WAV chunk's speech to a similar level
                 before joining (see src/speech_layout.py).
+            speaker_tempo: Speed factor per speaker applied to WAV chunks
+                when joining (pitch unchanged), e.g. {"narrator": 1.03}.
         """
         self.crossfade_ms = crossfade_ms
         self.intro_silence_ms = max(0, intro_silence_ms)
@@ -128,6 +131,8 @@ class AudioMerger:
         self.acx_compliance = bool(acx_compliance)
         self.natural_pauses = bool(natural_pauses)
         self.chunk_leveling = bool(chunk_leveling)
+        from .speech_layout import parse_speaker_tempo
+        self.speaker_tempo = parse_speaker_tempo(speaker_tempo or {})
         self.bitrate_kbps = None
         if bitrate_kbps:
             self.bitrate_kbps = max(32, min(int(bitrate_kbps), 512))
@@ -196,7 +201,7 @@ class AudioMerger:
 
         intro_silence = _make_silence_wav(self.intro_silence_ms, "intro")
         all_wav = all(str(f).lower().endswith(".wav") for f in input_files)
-        layout = all_wav and (self.natural_pauses or self.chunk_leveling)
+        layout = all_wav and (self.natural_pauses or self.chunk_leveling or bool(self.speaker_tempo))
         segment_silence = None if layout and self.natural_pauses else _make_silence_wav(self.inter_chunk_silence_ms, "segment")
         leveled_dir = output_path.parent / f".{output_path.stem}.leveled"
 
@@ -204,11 +209,14 @@ class AudioMerger:
             from . import speech_layout
 
             sources = list(input_files)
-            if self.chunk_leveling:
+            speakers = speech_layout.load_chunk_info(sources) if self.speaker_tempo else {}
+            if self.chunk_leveling or self.speaker_tempo:
                 gains = []
                 leveled = []
                 for index, source in enumerate(sources):
-                    path, gain = speech_layout.level_file(source, leveled_dir / f"{index:06d}.wav")
+                    tempo = self.speaker_tempo.get(speakers[source].speaker, 1.0) if speakers else 1.0
+                    path, gain = speech_layout.level_file(source, leveled_dir / f"{index:06d}.wav",
+                                                          leveling=self.chunk_leveling, tempo=tempo)
                     leveled.append(path)
                     gains.append(gain)
                 adjusted = [g for g in gains if g]

@@ -29,7 +29,7 @@ LLM preparation chunking is separate and is configured under **Text prep (LLM)**
 
 ## Crossfade
 
-**Crossfade** (seconds) defaults to 0.1 seconds and smooths joins during merge. Increase it only to hide audible boundaries; too much overlap can swallow consonants or make closely spaced dialogue sound rushed.
+**Crossfade** (seconds) is saved with each job, but the current merge joins chunks end to end with ffmpeg and does not apply it. To space chunks, use **Natural pauses between passages** or **Segment silence** below.
 
 ## Silence
 
@@ -39,7 +39,13 @@ LLM preparation chunking is separate and is configured under **Text prep (LLM)**
 
 **Natural pauses between passages** replaces Segment silence with a pause sized from each join: about 0.2 seconds when the sentence continues into the next passage (a dialogue line followed by "said Tuppence"), 0.45 seconds after a sentence by the same speaker, and 0.55 seconds when a different speaker follows a full stop. Pause markers keep their own length. Cloud voices such as Gemini return passages with almost no silence at either end, so without this or Segment silence, passages run into each other.
 
-**Even out passage loudness** measures each passage's speech level and moves it most of the way to a common level before joining (within 12 dB, and never past −1 dBFS peaks). Without it, each passage keeps the loudness the voice engine produced, which can differ by 10 dB or more between characters. Both options apply when outputs are built, so **Rebuild** in the Library applies them to an existing job without generating any audio again.
+**Even out passage loudness** measures each passage's speech level and moves it most of the way to a common level before joining (within 12 dB, and never past −1 dBFS peaks). Without it, each passage keeps the loudness the voice engine produced, which can differ by 10 dB or more between characters. **Speed changes when joining** speeds a speaker up or down while chapters are built, without changing pitch, for example `narrator=1.03`. Use it to correct a voice speed after generation: change the value and rebuild instead of regenerating. A change of a few percent is hard to hear as processing; large changes can sound artificial.
+
+These options apply when outputs are built, so **Rebuild** in the Library applies them to an existing job without generating any audio again.
+
+## Pronunciation check
+
+In Library chunk review, **Check pronunciation** transcribes each passage on this computer and marks passages whose words differ from the script with **Check words** (for example "Gold" heard as "Golf"). Regenerate those, then rebuild. Nothing is sent online; the speech model (`speech_check_model`, default distil-large-v3, about 1.5 GB) downloads the first time. It needs the `faster-whisper` package in TTS-Story's environment. Results are kept per passage, so after regenerating, only changed passages are checked again. Character names and unusual words can be flagged when the recognizer spells them differently; listen before regenerating.
 
 ## Pause markers
 
