@@ -13279,20 +13279,72 @@ def _speech_check_review_items(job_id: str, job_dir: Path) -> List[Dict[str, Any
         pass
     items = speech_check.review_items(job_dir, chunks, titles, _speech_check_ignored())
     for item in items:
-        rel = item['relative_file'].replace(chr(92), '/')
-        current = job_dir / rel
-        previous = job_dir / PREVIOUS_TAKES_DIR / rel
-        try:
-            stamp = int(current.stat().st_mtime)
-            item["take_time"] = datetime.fromtimestamp(current.stat().st_mtime).isoformat(timespec="seconds")
-        except OSError:
-            stamp = 0
-        # The version in the address makes the browser fetch a new take instead of a remembered one.
-        item["file_url"] = f"/static/audio/{job_id}/{rel}?take={stamp}"
-        if previous.exists():
-            item["previous_url"] = f"/static/audio/{job_id}/{PREVIOUS_TAKES_DIR}/{rel}?take={int(previous.stat().st_mtime)}"
-            item["previous_time"] = datetime.fromtimestamp(previous.stat().st_mtime).isoformat(timespec="seconds")
+        item.update(_take_info(job_id, job_dir, item["relative_file"]))
     return items
+
+
+def _take_info(job_id: str, job_dir: Path, relative_file: str) -> Dict[str, Any]:
+    """Player addresses and times for a passage's current take and the one it replaced."""
+    rel = str(relative_file or "").replace(chr(92), "/")
+    current = job_dir / rel
+    previous = job_dir / PREVIOUS_TAKES_DIR / rel
+    info: Dict[str, Any] = {}
+    try:
+        stamp = int(current.stat().st_mtime)
+        info["take_time"] = datetime.fromtimestamp(current.stat().st_mtime).isoformat(timespec="seconds")
+    except OSError:
+        stamp = 0
+    # The version in the address makes the browser fetch a new take instead of a remembered one.
+    info["file_url"] = f"/static/audio/{job_id}/{rel}?take={stamp}"
+    if previous.exists():
+        info["previous_url"] = f"/static/audio/{job_id}/{PREVIOUS_TAKES_DIR}/{rel}?take={int(previous.stat().st_mtime)}"
+        info["previous_time"] = datetime.fromtimestamp(previous.stat().st_mtime).isoformat(timespec="seconds")
+    return info
+
+
+RECENT_REGENERATED_LIMIT = 50
+
+
+def _recently_regenerated(job_id: str, job_dir: Path, flagged_ids: set) -> List[Dict[str, Any]]:
+    """Passages of this book regenerated lately (newest first), whether or not they are still flagged."""
+    meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
+    by_id = {str(c.get("id")): c for c in meta.get("chunks") or []}
+    titles: Dict[str, str] = {}
+    try:
+        manifest = json.loads((job_dir / "review_manifest.json").read_text(encoding="utf-8"))
+        for chapter in manifest.get("chapters") or []:
+            for rel in chapter.get("chunk_files") or []:
+                titles[str(rel).replace(chr(92), "/")] = str(chapter.get("title") or "")
+    except (OSError, ValueError):
+        pass
+    results = speech_check.load_results(job_dir)
+    seen, recent = set(), []
+    books = redo_history.books(REDO_HISTORY_PATH, [], per_book=500)
+    passages = next((b["passages"] for b in books if b["job_id"] == job_id), [])
+    for passage in passages:  # newest first
+        chunk_id = str(passage.get("chunk_id"))
+        chunk = by_id.get(chunk_id)
+        if chunk_id in seen or not chunk or passage.get("status") != "completed":
+            continue
+        seen.add(chunk_id)
+        checked = speech_check.current_result(results, chunk, job_dir) or {}
+        rel = str(chunk.get("relative_file") or "")
+        item = {
+            "chunk_id": chunk_id,
+            "speaker": chunk.get("speaker") or "",
+            "chapter": titles.get(rel.replace(chr(92), "/"), ""),
+            "text": chunk.get("text") or "",
+            "heard": checked.get("heard"),
+            "previous_heard": (checked.get("previous") or {}).get("heard"),
+            "check": ("not checked yet" if not checked else
+                      "still flagged" if chunk_id in flagged_ids else "matches the script"),
+            "regenerated_at": passage.get("completed_at"),
+        }
+        item.update(_take_info(job_id, job_dir, rel))
+        recent.append(item)
+        if len(recent) >= RECENT_REGENERATED_LIMIT:
+            break
+    return recent
 
 
 def _run_quality_pass(job_id: str, job_dir: Path, model: str) -> None:
@@ -13496,7 +13548,12 @@ def library_speech_check_review(job_id):
     meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
     items = _speech_check_review_items(job_id, job_dir)
     results = speech_check.load_results(job_dir)
-    return jsonify({"success": True, "items": items, "cloud": str(meta.get("engine") or "") in CLOUD_TTS_ENGINES,
+    try:
+        recent = _recently_regenerated(job_id, job_dir, {i["chunk_id"] for i in items if i.get("decision") != "fine"})
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not list recently regenerated passages: %s", exc)
+        recent = []
+    return jsonify({"success": True, "items": items, "recent": recent, "cloud": str(meta.get("engine") or "") in CLOUD_TTS_ENGINES,
                     "accepted_spellings": results.get("accepted_spellings") or {},
                     "ignore_words": _speech_check_ignore_list(),
                     "max_regenerations": QUALITY_PASS_MAX_REGENERATIONS})

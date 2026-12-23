@@ -447,3 +447,22 @@ def test_redo_can_correct_the_script_or_only_the_spoken_words(app_module, monkey
     assert calls == [("Gold's. Probably gold.", None), ("Gold's. Probably gold.", "Gold's. Probably gohld.")]
     with pytest.raises(ValueError):
         app_module.apply_rewrites('Gold.', [{**script_fix, 'scope': 'everywhere'}])
+
+
+def test_regenerated_passages_stay_reviewable_after_they_pass_the_check(app_module, monkeypatch, tmp_path):
+    job = make_book(tmp_path)
+    FakeTranscriber.heard = {'tts_chunk_000000.wav': ['Golf. Probably gold.', 'Gold. Probably gold.'],
+                             'tts_chunk_000001.wav': ['No.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    speech_check.check_job(job, FakeTranscriber())
+    path = job / 'chapter_01' / 'chunks' / 'tts_chunk_000000.wav'
+    os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 60))  # the new take
+    speech_check.check_job(job, FakeTranscriber())
+    app_module.redo_history.record_passage(app_module.REDO_HISTORY_PATH, {
+        'job_id': 'book1', 'chunk_id': '1-0', 'status': 'completed',
+        'requested_at': '2026-12-22T21:10:00', 'completed_at': '2026-12-22T21:10:20'})
+    data = app_module.app.test_client().get('/api/library/book1/speech-check/review').get_json()
+    assert data['items'] == []  # no longer flagged...
+    recent = data['recent'][0]  # ...but still there to listen to
+    assert (recent['chunk_id'], recent['check'], recent['heard']) == ('1-0', 'matches the script', 'Gold. Probably gold.')
+    assert recent['previous_heard'] == 'Golf. Probably gold.' and recent['regenerated_at'] == '2026-12-22T21:10:20'
+    assert recent['file_url'].startswith('/static/audio/book1/chapter_01/chunks/tts_chunk_000000.wav?take=')

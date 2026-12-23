@@ -2787,7 +2787,7 @@ async function loadFlagReview(jobId, open) {
         });
         const open_items = data.items.filter((item) => item.decision !== 'fine');
         if (button) {
-            button.hidden = data.items.length === 0;
+            button.hidden = data.items.length === 0 && !(data.recent || []).length;
             button.textContent = `Review flagged (${open_items.length})`;
         }
         if (open) renderFlagReview(jobId);
@@ -2884,6 +2884,27 @@ function flagItemHtml(item) {
     </div>`;
 }
 
+function recentItemHtml(item) {
+    const result = item.check === 'matches the script' ? 'Checked again: matches the script'
+        : item.check === 'still flagged' ? 'Checked again: still flagged (see below)' : 'Not checked yet';
+    return `<div class="flag-item flag-item-recent" id="flag-recent-${libraryEscapeAttr(item.chunk_id)}" data-chunk-id="${libraryEscapeAttr(item.chunk_id)}">
+        <div class="flag-item-head">
+            <audio class="flag-audio flag-audio-recent" controls preload="none" src="${libraryEscapeAttr(item.file_url)}"></audio>
+            <span class="flag-id">#${escapeHtml(item.chunk_id)}</span>
+            <span class="flag-where">${escapeHtml(item.chapter || '')}</span>
+            <span class="flag-take">Regenerated ${escapeHtml(flagTakeTime(item.regenerated_at || item.take_time))}</span>
+            <span class="flag-check flag-check-${item.check === 'matches the script' ? 'ok' : 'open'}">${escapeHtml(result)}</span>
+            <button type="button" class="btn btn-ghost btn-xs flag-recent-again" title="Regenerate this passage again (one request to a cloud voice)">Regenerate again</button>
+        </div>
+        <div class="flag-passage flag-passage-this"><span class="flag-label">Script</span>
+            <span><span class="flag-speaker">${escapeHtml(item.speaker)}:</span> ${escapeHtml(item.text)}</span></div>
+        ${item.heard ? `<div class="flag-passage flag-passage-heard"><span class="flag-label">Heard</span><span>${escapeHtml(item.heard)}</span></div>` : ''}
+        ${item.previous_url ? `<div class="flag-passage flag-passage-previous"><span class="flag-label">Before redo</span>
+            <span class="flag-previous-row"><audio class="flag-audio flag-audio-previous" controls preload="none" src="${libraryEscapeAttr(item.previous_url)}"></audio>
+            <span>Previous take from ${escapeHtml(flagTakeTime(item.previous_time))}${item.previous_heard ? `, heard as: ${escapeHtml(item.previous_heard)}` : ''}</span></span></div>` : ''}
+    </div>`;
+}
+
 function renderFlagReview(jobId) {
     const panel = document.getElementById('flag-review');
     const data = flagReviewState.data;
@@ -2902,6 +2923,13 @@ function renderFlagReview(jobId) {
             <summary><strong>${title}</strong> (${items.length})</summary>
             <p class="flag-note">${note}</p>${items.map(flagItemHtml).join('')}</details>`;
     }).join('');
+    const recent = data.recent || [];
+    const recentSection = recent.length
+        ? `<details class="flag-group flag-group-recent" open>
+            <summary><strong>Recently regenerated</strong> (${recent.length})</summary>
+            <p class="flag-note">Every passage regenerated in this book, newest first, whatever the check found. Play each to make sure it sounds right.</p>
+            ${recent.map(recentItemHtml).join('')}</details>`
+        : '';
     const fineSection = fineItems.length
         ? `<details class="flag-group"><summary><strong>Marked as sounding right</strong> (${fineItems.length})</summary>${fineItems.map(flagItemHtml).join('')}</details>`
         : '';
@@ -2920,6 +2948,7 @@ function renderFlagReview(jobId) {
                     : '<span class="flag-note">none yet. Use “Don’t check …” on a flag to add one.</span>'}
             </div>
         </div>
+        ${recentSection}
         ${open_items.length || fineItems.length ? sections + fineSection : '<p class="flag-note">Nothing flagged. Run Check pronunciation first if you have not.</p>'}`;
     panel.hidden = false;
     updateFlagRedoButton();
@@ -3094,6 +3123,16 @@ function wireFlagReview(jobId, panel) {
             button.disabled = false;
         }
     }));
+    panel.querySelectorAll('.flag-recent-again').forEach((button) => button.addEventListener('click', async () => {
+        const id = button.closest('.flag-item')?.dataset.chunkId;
+        if (!id) return;
+        button.disabled = true;
+        await startFlagRedo(jobId, [id], true);
+        button.disabled = false;
+    }));
+    panel.querySelectorAll('.flag-audio-recent').forEach((audio) => audio.addEventListener('play', () => {
+        panel.querySelectorAll('.flag-audio').forEach((other) => { if (other !== audio) other.pause(); });
+    }));
     panel.querySelector('#flag-redo-run')?.addEventListener('click', async () => {
         const ids = Array.from(flagReviewState.ticked);
         if (ids.length) await startFlagRedo(jobId, ids, true);
@@ -3195,11 +3234,13 @@ async function postFlagReview(jobId, action, body) {
 const redoProgressDismissed = {};
 
 // Open Review flagged at one passage: expand its group, bring it into view and play it.
-async function openFlagReviewAt(jobId, chunkId, play) {
+async function openFlagReviewAt(jobId, chunkId, play, preferRecent) {
     await loadFlagReview(jobId, true);
-    const item = document.getElementById(`flag-item-${chunkId}`);
+    const recent = document.getElementById(`flag-recent-${chunkId}`);
+    const flagged = document.getElementById(`flag-item-${chunkId}`);
+    const item = preferRecent ? (recent || flagged) : (flagged || recent);
     if (!item) {
-        flagReviewState.notice = `#${chunkId} is no longer flagged.`;
+        flagReviewState.notice = `#${chunkId} is not in this review.`;
         renderFlagReview(jobId);
         return;
     }
@@ -3207,7 +3248,7 @@ async function openFlagReviewAt(jobId, chunkId, play) {
     item.scrollIntoView({block: 'center', behavior: 'smooth'});
     item.classList.add('flag-item-focus');
     setTimeout(() => item.classList.remove('flag-item-focus'), 2500);
-    if (play) item.querySelector('.flag-audio')?.play().catch(() => {});
+    if (play) item.querySelector('.flag-audio:not(.flag-audio-previous)')?.play().catch(() => {});
 }
 const REDO_STATUS_LABELS = {queued: 'waiting', running: 'generating…', completed: 'done', failed: 'failed', paused: 'paused (limit)', cancelled: 'stopped'};
 
@@ -3227,10 +3268,9 @@ function renderRedoProgress(jobId, state) {
         let cls = p.status;
         if (p.status === 'completed' && p.still_flagged === true) { label = 'done · still flagged, listen'; cls = 'still'; }
         if (p.status === 'completed' && p.still_flagged === false) { label = 'done · now matches the script'; cls = 'clean'; }
-        const listen = p.status === 'completed' && p.still_flagged === true;
-        if (listen) {
+        if (p.status === 'completed') {
             return `<li class="redo-chip redo-${cls}"><button type="button" class="redo-listen" data-chunk-id="${libraryEscapeAttr(p.chunk_id)}"
-                title="Open this passage in Review flagged and play it"><strong>#${escapeHtml(p.chunk_id)}</strong> still flagged · ▶ Listen</button></li>`;
+                title="Play the new take (opens it under Recently regenerated)"><strong>#${escapeHtml(p.chunk_id)}</strong> ${escapeHtml(label)} · ▶ Listen</button></li>`;
         }
         return `<li class="redo-chip redo-${cls}" title="${libraryEscapeAttr(p.error || '')}"><strong>#${escapeHtml(p.chunk_id)}</strong> ${escapeHtml(label)}</li>`;
     }).join('');
@@ -3247,7 +3287,7 @@ function renderRedoProgress(jobId, state) {
         ${finished ? `<div class="redo-result">${escapeHtml(state.message || '')}</div>` : ''}`;
     box.hidden = false;
     box.querySelectorAll('.redo-listen').forEach((button) => button.addEventListener('click', () => {
-        openFlagReviewAt(jobId, button.dataset.chunkId, true);
+        openFlagReviewAt(jobId, button.dataset.chunkId, true, true);
     }));
     box.querySelector('#redo-progress-dismiss')?.addEventListener('click', () => {
         redoProgressDismissed[jobId] = String(state.started_at);
@@ -3284,7 +3324,7 @@ async function runQualityPass(jobId, start) {
                 while (Date.now() < until && !document.getElementById('flag-review-open')) {
                     await new Promise((resolve) => setTimeout(resolve, 150));
                 }
-                await openFlagReviewAt(jobId, returnTo, true);
+                await openFlagReviewAt(jobId, returnTo, true, true);
             }
             return;
         }

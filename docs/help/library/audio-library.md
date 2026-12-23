@@ -37,6 +37,7 @@ At the top of chunk review:
 
 - **Check pronunciation** transcribes every passage on this computer and marks those whose words differ from the script with **Check words**.
 - **Start automatic quality pass** checks pronunciation and then opens **Review flagged**. Nothing is regenerated until you decide.
+- **Recently regenerated** (at the top of Review flagged) lists every passage regenerated in the book, newest first, whether or not it is still flagged: a player for the new take, when it was regenerated, what the re-check found and heard, the previous take to compare, and **Regenerate again**. Every finished passage in the progress box has **▶ Listen**, which opens and plays it there.
 - **Review flagged** lists each flagged passage by its ID (for example `#2-133`: chapter 2, passage 133) with the passage before and after for context. The words that differ are highlighted in the script and in what was heard. Flags are grouped:
   - **Most likely real mistakes** are ticked for redo.
   - **Could go either way** are not ticked.

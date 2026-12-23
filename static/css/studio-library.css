@@ -2450,3 +2450,5 @@
     color: var(--st-text-2, inherit);
     font-size: 12px;
 }
+#chunk-review-modal .flag-check-ok { color: #8cc58c; }
+#chunk-review-modal .flag-check-open { color: #d98a72; }
