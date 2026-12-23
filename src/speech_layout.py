@@ -169,12 +169,22 @@ def parse_speaker_tempo(value) -> Dict[str, float]:
     return result
 
 
+_FFMPEG_LOOKUP: List[Optional[str]] = []
+
+
+def _ffmpeg() -> Optional[str]:
+    """ffmpeg's path, looked up once (the lookup prints a line each time it runs)."""
+    if not _FFMPEG_LOOKUP:
+        from .audio_merger import _find_ffmpeg
+        _FFMPEG_LOOKUP.append(_find_ffmpeg())
+    return _FFMPEG_LOOKUP[0]
+
+
 def _change_tempo(source: str, destination: Path, factor: float) -> bool:
     """Speed speech up or down without changing pitch (ffmpeg atempo)."""
     import subprocess
-    from .audio_merger import _find_ffmpeg
 
-    ffmpeg = _find_ffmpeg()
+    ffmpeg = _ffmpeg()
     if not ffmpeg:
         logger.warning("ffmpeg not found; speed change skipped for %s", source)
         return False
