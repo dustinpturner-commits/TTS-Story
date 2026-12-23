@@ -95,6 +95,7 @@ data/llm_profile_usage.json
 data/projects.json
 data/engine-first-run.json
 data/gemini_tts_quota.json
+data/passage_redo_history.json
 data/tts_cache/
 data/engine-installs/
 data/*.db
