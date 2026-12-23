@@ -2350,3 +2350,31 @@
     min-width: 160px;
     padding: 2px 6px;
 }
+#chunk-review-modal .flag-ignore-list {
+    flex-basis: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+}
+#chunk-review-modal .flag-ignore-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 4px 1px 8px;
+    border: 1px solid var(--st-border-strong, #3a352f);
+    border-radius: 12px;
+    background: var(--st-control, transparent);
+}
+#chunk-review-modal .flag-ignore-remove {
+    border: 0;
+    background: transparent;
+    color: var(--st-text-3, inherit);
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 4px;
+}
+#chunk-review-modal .flag-ignore-remove:hover {
+    color: var(--st-text-strong, inherit);
+}

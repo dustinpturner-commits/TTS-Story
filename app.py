@@ -13343,6 +13343,7 @@ def library_speech_check_review(job_id):
     results = speech_check.load_results(job_dir)
     return jsonify({"success": True, "items": items, "cloud": str(meta.get("engine") or "") in CLOUD_TTS_ENGINES,
                     "accepted_spellings": results.get("accepted_spellings") or {},
+                    "ignore_words": _speech_check_ignore_list(),
                     "max_regenerations": QUALITY_PASS_MAX_REGENERATIONS})
 
 

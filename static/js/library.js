@@ -2888,6 +2888,13 @@ function renderFlagReview(jobId) {
             <button type="button" class="btn btn-sm btn-primary" id="flag-redo-run"></button>
             <button type="button" class="btn btn-sm btn-ghost" id="flag-review-close">Close</button>
             <span class="flag-notice" role="status">${escapeHtml(flagReviewState.notice || '')}</span>
+            <div class="flag-ignore-list">
+                <span class="flag-label" title="Saved with TTS-Story's settings (Settings → Audio &amp; generation → Words not to check). Applies to every book.">Words not to check:</span>
+                ${(data.ignore_words || []).length
+                    ? data.ignore_words.map((word) => `<span class="flag-ignore-chip">${escapeHtml(word)}
+                        <button type="button" class="flag-ignore-remove" data-word="${libraryEscapeAttr(word)}" aria-label="Check “${libraryEscapeAttr(word)}” again" title="Check this word again">×</button></span>`).join('')
+                    : '<span class="flag-note">none yet. Use “Don’t check …” on a flag to add one.</span>'}
+            </div>
         </div>
         ${open_items.length || fineItems.length ? sections + fineSection : '<p class="flag-note">Nothing flagged. Run Check pronunciation first if you have not.</p>'}`;
     panel.hidden = false;
@@ -2948,10 +2955,7 @@ function wireFlagReview(jobId, panel) {
             flagReviewState.notice = decision
                 ? `#${item.chunk_id} moved to “Marked as sounding right” (at the bottom).`
                 : `#${item.chunk_id} moved back to the list to review.`;
-            const scroll = panel.closest('.modal-body, #chunk-review-modal-body') || document.scrollingElement;
-            const top = scroll ? scroll.scrollTop : 0;
-            await loadFlagReview(jobId, true);
-            if (scroll) scroll.scrollTop = top;
+            await rerenderFlagReviewKeepingPlace(jobId, button, true);
         } else {
             button.disabled = false;
         }
@@ -2963,7 +2967,7 @@ function wireFlagReview(jobId, panel) {
         if (!diff) return;
         button.disabled = true;
         if (await postFlagReview(jobId, 'accept-spelling', {expected: diff.expected, heard: diff.heard, accept})) {
-            await loadFlagReview(jobId, true);
+            await rerenderFlagReviewKeepingPlace(jobId, button, true);
         } else {
             button.disabled = false;
         }
@@ -2996,8 +3000,7 @@ function wireFlagReview(jobId, panel) {
         flagReviewState.rewrites[id][editor.dataset.diff] = {start: d.script_start, end: d.script_end, original: d.script_original, text};
         flagReviewState.ticked.add(id);
         flagReviewState.notice = `#${item.chunk_id} ticked for redo; it will say “${text}”.`;
-        renderFlagReview(jobId);
-        document.getElementById(`flag-item-${id}`)?.scrollIntoView({block: 'nearest'});
+        rerenderFlagReviewKeepingPlace(jobId, editor, false);
     };
     panel.querySelectorAll('.flag-rewrite-save').forEach((button) => button.addEventListener('click', () => saveRewrite(button.closest('.flag-rewrite-editor'))));
     panel.querySelectorAll('.flag-rewrite-input').forEach((input) => input.addEventListener('keydown', (event) => {
@@ -3008,7 +3011,25 @@ function wireFlagReview(jobId, panel) {
         const {id} = itemOf(button);
         delete (flagReviewState.rewrites[id] || {})[button.dataset.diff];
         if (!Object.keys(flagReviewState.rewrites[id] || {}).length) delete flagReviewState.rewrites[id];
-        renderFlagReview(jobId);
+        rerenderFlagReviewKeepingPlace(jobId, button, false);
+    }));
+    panel.querySelectorAll('.flag-ignore-remove').forEach((button) => button.addEventListener('click', async () => {
+        const word = button.dataset.word;
+        button.disabled = true;
+        try {
+            const response = await fetch('/api/speech-check/ignore-words', {method: 'POST',
+                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({remove: word})});
+            const data = await response.json();
+            if (!response.ok || !data.success) throw new Error(data.error || 'Could not save');
+            const before = flagReviewState.data.items.length;
+            await loadFlagReview(jobId, false);
+            const back = flagReviewState.data.items.length - before;
+            flagReviewState.notice = `“${word}” is checked again; ${back} passage${back === 1 ? '' : 's'} back in the list.`;
+            await rerenderFlagReviewKeepingPlace(jobId, null, false);
+        } catch (error) {
+            alert(error.message);
+            button.disabled = false;
+        }
     }));
     panel.querySelectorAll('.flag-ignore').forEach((button) => button.addEventListener('click', async () => {
         const word = button.dataset.word;
@@ -3021,11 +3042,8 @@ function wireFlagReview(jobId, panel) {
             const before = flagReviewState.data.items.length;
             await loadFlagReview(jobId, false);
             const cleared = before - flagReviewState.data.items.length;
-            flagReviewState.notice = `“${word}” won't be checked any more; ${cleared} passage${cleared === 1 ? '' : 's'} cleared. Undo in Settings → Audio & generation → Words not to check.`;
-            const scroll = panel.closest('#chunk-review-modal-body') || document.scrollingElement;
-            const top = scroll ? scroll.scrollTop : 0;
-            renderFlagReview(jobId);
-            if (scroll) scroll.scrollTop = top;
+            flagReviewState.notice = `“${word}” won't be checked any more; ${cleared} passage${cleared === 1 ? '' : 's'} cleared. It's in the Words not to check list at the top of this review.`;
+            await rerenderFlagReviewKeepingPlace(jobId, button, false);
         } catch (error) {
             alert(error.message);
             button.disabled = false;
@@ -3058,6 +3076,36 @@ function wireFlagReview(jobId, panel) {
             alert(error.message);
         }
     });
+}
+
+function flagScrollParent(el) {
+    for (let node = el?.parentElement; node; node = node.parentElement) {
+        const style = getComputedStyle(node);
+        if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight) return node;
+    }
+    return document.scrollingElement || document.documentElement;
+}
+
+// Re-draw the list without moving what the reader was looking at: the clicked
+// passage stays put, or, if it left the list, the next one takes its place.
+async function rerenderFlagReviewKeepingPlace(jobId, fromEl, reload) {
+    const panel = document.getElementById('flag-review');
+    const item = fromEl?.closest('.flag-item');
+    const candidates = [];
+    if (item) {
+        candidates.push(item.id);
+        for (let next = item.nextElementSibling; next; next = next.nextElementSibling) {
+            if (next.classList?.contains('flag-item')) candidates.push(next.id);
+        }
+    }
+    const anchor = item || panel;
+    const scroller = flagScrollParent(anchor);
+    const oldTop = anchor ? anchor.getBoundingClientRect().top : 0;
+    if (reload) await loadFlagReview(jobId, false);
+    renderFlagReview(jobId);
+    const target = candidates.map((id) => document.getElementById(id)).find(Boolean)
+        || document.getElementById('flag-review');
+    if (target && scroller) scroller.scrollTop += target.getBoundingClientRect().top - oldTop;
 }
 
 async function postFlagReview(jobId, action, body) {

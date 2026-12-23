@@ -273,7 +273,8 @@ def test_words_not_to_check_clear_existing_flags_in_every_view(app_module, monke
     words = client.post('/api/speech-check/ignore-words', json={'add': 'Gold'}).get_json()['words']
     assert words == ['Gold']
     assert client.post('/api/speech-check/ignore-words', json={'add': 'gold'}).get_json()['words'] == ['Gold']
-    assert client.get('/api/library/book1/speech-check/review').get_json()['items'] == []
+    review = client.get('/api/library/book1/speech-check/review').get_json()
+    assert review['items'] == [] and review['ignore_words'] == ['Gold']
     assert client.get('/api/library/book1/speech-check').get_json()['summary']['mismatch'] == 0
     assert client.post('/api/speech-check/ignore-words', json={'remove': 'GOLD'}).get_json()['words'] == []
     assert len(client.get('/api/library/book1/speech-check/review').get_json()['items']) == 1
