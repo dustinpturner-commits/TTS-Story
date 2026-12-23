@@ -13271,7 +13271,7 @@ PREVIEW_SECONDS = 60.0
 
 @app.route('/api/library/<job_id>/preview', methods=['POST'])
 def library_preview(job_id):
-    """Build about a minute of the first chapter with this book's current build settings."""
+    """Build about the first minute of the book with its current build settings."""
     import soundfile as sf
 
     job_dir = OUTPUT_DIR / job_id
@@ -13281,9 +13281,15 @@ def library_preview(job_id):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     chapters = [c for c in manifest.get("chapters") or [] if c.get("chunk_files")]
     data = request.get_json(silent=True) or {}
-    index = int(data.get("chapter", 0) or 0)
-    files = (chapters[min(index, len(chapters) - 1)]["chunk_files"] if chapters
-             else manifest.get("all_full_story_chunks") or [])
+    if not chapters:
+        files = manifest.get("all_full_story_chunks") or []
+    elif data.get("chapter") is not None:
+        index = int(data.get("chapter") or 0)
+        files = chapters[max(0, min(index, len(chapters) - 1))]["chunk_files"]
+    else:
+        # Start of the book: carry on into the next chapters when the first one
+        # is short (a title card), so the preview really is about a minute long.
+        files = [rel for chapter in chapters for rel in chapter["chunk_files"]]
     picked, seconds = [], 0.0
     for rel in files:
         path = job_dir / rel

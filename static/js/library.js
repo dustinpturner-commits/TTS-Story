@@ -2635,7 +2635,7 @@ function renderChunkReviewModal(data) {
             <span id="speech-check-status" class="speech-check-status" role="status"></span>
             <button class="btn btn-sm btn-secondary" id="speech-check-run" type="button">Check pronunciation</button>
             <button class="btn btn-sm btn-primary" id="quality-pass-run" type="button" title="Check pronunciation, regenerate flagged passages once (one Google request each for cloud voices), check again, then rebuild the book">Start automatic quality pass</button>
-            <button class="btn btn-sm btn-ghost" id="build-preview-run" type="button" title="Build about a minute of the first chapter with this book's current pause, loudness and speed settings">Preview first minute</button>
+            <button class="btn btn-sm btn-ghost" id="build-preview-run" type="button" title="Build about the first minute of the book with its current pause, loudness and speed settings">Preview first minute</button>
             <span id="quality-pass-status" class="speech-check-status" role="status"></span>
             <audio id="build-preview-audio" controls hidden></audio>
         </div>

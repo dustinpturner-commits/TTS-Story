@@ -100,6 +100,22 @@ def test_preview_builds_with_book_settings(app_module, tmp_path):
     assert (tmp_path / 'book1' / 'preview' / 'preview.mp3').exists()
 
 
+
+@pytest.mark.skipif(not shutil.which('ffmpeg'), reason='ffmpeg required')
+def test_preview_continues_past_a_short_title_chapter(app_module, monkeypatch, tmp_path):
+    job = make_book(tmp_path)
+    manifest = json.loads((job / 'review_manifest.json').read_text(encoding='utf-8'))
+    files = manifest['chapters'][0]['chunk_files']
+    # Title card: chapter one holds only the first passage, chapter two the rest.
+    manifest['chapters'] = [{'index': 0, 'title': 'Title', 'chapter_dir': 'chapter_01', 'chunk_files': files[:1]},
+                            {'index': 1, 'title': 'Chapter 1', 'chapter_dir': 'chapter_01', 'chunk_files': files[1:]}]
+    (job / 'review_manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    monkeypatch.setattr(app_module, 'PREVIEW_SECONDS', 2.5)
+    client = app_module.app.test_client()
+    assert client.post('/api/library/book1/preview', json={}).get_json()['chunks'] == 3
+    assert client.post('/api/library/book1/preview', json={'chapter': 0}).get_json()['chunks'] == 1
+
+
 def test_speaker_tempo_is_saved_per_book(app_module, tmp_path):
     make_book(tmp_path)
     client = app_module.app.test_client()
