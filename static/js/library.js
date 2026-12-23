@@ -2778,6 +2778,10 @@ async function loadFlagReview(jobId, open) {
             const ticked = item.redo_choice === true || (item.redo_choice == null && item.verdict === 'likely');
             if (ticked) flagReviewState.ticked.add(item.chunk_id);
             (item.rewrites || []).forEach((rewrite) => {
+                if (rewrite.start === 0 && rewrite.end === (item.text || '').length) {
+                    flagReviewState.rewrites[item.chunk_id] = {all: rewrite};
+                    return;
+                }
                 const index = item.differences.findIndex((d) => d.script_start === rewrite.start);
                 if (index >= 0) {
                     flagReviewState.rewrites[item.chunk_id] = flagReviewState.rewrites[item.chunk_id] || {};
@@ -2839,21 +2843,7 @@ function flagItemHtml(item) {
                  title="Use this when the voice says the word correctly and only the checker spells it differently">Accept “${escapeHtml(d.heard)}” for “${escapeHtml(d.expected)}” in this book</button>`
             : (d.reason === 'accepted'
                 ? `<button type="button" class="btn btn-ghost btn-xs flag-unaccept" data-diff="${index}">Stop accepting “${escapeHtml(d.heard)}”</button>` : '');
-        const rewrite = (flagReviewState.rewrites[item.chunk_id] || {})[index];
-        const sayAs = d.script_start === null || d.script_start === undefined ? ''
-            : rewrite
-                ? `<span class="flag-rewrite">${rewrite.scope === 'script' ? 'Script will read' : 'Redo will say'} “${escapeHtml(rewrite.text)}”</span>
-                   <button type="button" class="btn btn-ghost btn-xs flag-rewrite-remove" data-diff="${index}">Remove</button>`
-                : `<button type="button" class="btn btn-ghost btn-xs flag-rewrite-open" data-diff="${index}"
-                     title="Change these words, then regenerate this passage">Change words…</button>
-                   <span class="flag-rewrite-editor" data-diff="${index}" hidden>
-                     <input type="text" class="flag-rewrite-input" maxlength="200" value="${libraryEscapeAttr(d.script_original || '')}" aria-label="Change “${libraryEscapeAttr(d.script_original || '')}” to">
-                     <label class="flag-rewrite-scope" title="Ticked: the book's text is corrected too (for a typo or missing apostrophe). Unticked: only the voice hears the new spelling; the text stays as written.">
-                       <input type="checkbox" class="flag-rewrite-script"> Also correct the script text</label>
-                     <button type="button" class="btn btn-primary btn-xs flag-rewrite-now" title="Regenerate this passage now with the change (one request to a cloud voice)">Regenerate now</button>
-                     <button type="button" class="btn btn-ghost btn-xs flag-rewrite-save" title="Tick this passage with the change and regenerate it later with the others">Save for later</button>
-                     <button type="button" class="btn btn-ghost btn-xs flag-rewrite-cancel">Cancel</button>
-                   </span>`;
+        const sayAs = '';
         const ignore = d.expected && d.expected.split(' ').length <= 3
             ? `<button type="button" class="btn btn-ghost btn-xs flag-ignore" data-word="${libraryEscapeAttr(d.script_original || d.expected)}"
                  title="Add to Words not to check (Settings → Audio & generation). Applies to every book, including passages already checked.">Don't check “${escapeHtml(d.script_original || d.expected)}”</button>`
@@ -2881,6 +2871,37 @@ function flagItemHtml(item) {
             <span>Previous take from ${escapeHtml(flagTakeTime(item.previous_time))}${item.previous_heard ? `, heard as: ${escapeHtml(item.previous_heard)}` : ''}</span></span></div>` : ''}
         ${flagNeighbourHtml('After', item.next, item)}
         <ul class="flag-changes">${changes}</ul>
+        ${flagPassageEditorHtml(item)}
+    </div>`;
+}
+
+function flagPassageEditorHtml(item) {
+    const edit = (flagReviewState.rewrites[item.chunk_id] || {}).all;
+    if (item.status === 'error') return '';
+    if (edit) {
+        return `<div class="flag-edit-saved">
+            <span class="flag-rewrite">${edit.scope === 'script' ? 'Script corrected to' : 'Redo will say'}: “${escapeHtml(edit.text)}”</span>
+            <button type="button" class="btn btn-ghost btn-xs flag-edit-open">Edit again</button>
+            <button type="button" class="btn btn-ghost btn-xs flag-rewrite-remove">Remove</button>
+        </div>`;
+    }
+    return `<div class="flag-edit-saved"><button type="button" class="btn btn-ghost btn-xs flag-edit-open"
+        title="Change any words in this passage, then regenerate it">Edit passage…</button></div>`;
+}
+
+function flagPassageEditorFormHtml(item) {
+    const edit = (flagReviewState.rewrites[item.chunk_id] || {}).all;
+    const value = edit ? edit.text : item.text;
+    return `<div class="flag-editor">
+        <textarea class="flag-editor-text" rows="${Math.min(8, Math.max(2, Math.ceil(value.length / 110)))}" aria-label="Passage text">${escapeHtml(value)}</textarea>
+        <div class="flag-editor-actions">
+            <label class="flag-rewrite-scope" title="Ticked: the book's text is corrected too (typos, missing apostrophes). Unticked: only the voice gets the new wording (respelled names); the text stays as written.">
+                <input type="checkbox" class="flag-rewrite-script" ${edit && edit.scope === 'script' ? 'checked' : ''}> Also correct the script text</label>
+            <button type="button" class="btn btn-primary btn-xs flag-editor-now" title="Regenerate this passage now with these words (one request to a cloud voice)">Regenerate now</button>
+            <button type="button" class="btn btn-ghost btn-xs flag-editor-save" title="Tick this passage with these words, to regenerate later with the others">Save for later</button>
+            <button type="button" class="btn btn-ghost btn-xs flag-editor-cancel">Cancel</button>
+            <span class="flag-note">Ctrl+Enter regenerates now. Esc cancels.</span>
+        </div>
     </div>`;
 }
 
@@ -3037,54 +3058,55 @@ function wireFlagReview(jobId, panel) {
         const id = el.closest('.flag-item')?.dataset.chunkId;
         return {id, item: flagReviewState.data.items.find((i) => i.chunk_id === id)};
     };
-    panel.querySelectorAll('.flag-rewrite-open').forEach((button) => button.addEventListener('click', () => {
-        const editor = button.parentElement.querySelector(`.flag-rewrite-editor[data-diff="${button.dataset.diff}"]`);
-        if (!editor) return;
-        editor.hidden = false;
-        button.hidden = true;
-        editor.querySelector('input')?.focus();
-    }));
-    panel.querySelectorAll('.flag-rewrite-cancel').forEach((button) => button.addEventListener('click', () => {
-        const editor = button.closest('.flag-rewrite-editor');
-        editor.hidden = true;
-        const open = editor.parentElement.querySelector('.flag-rewrite-open');
-        if (open) open.hidden = false;
-    }));
-    const saveRewrite = (editor) => {
-        const {id, item} = itemOf(editor);
-        const d = item?.differences[Number(editor.dataset.diff)];
-        const text = editor.querySelector('.flag-rewrite-input')?.value.trim();
-        if (!d || !text) return null;
-        const scope = editor.querySelector('.flag-rewrite-script')?.checked ? 'script' : 'spoken';
-        flagReviewState.rewrites[id] = flagReviewState.rewrites[id] || {};
-        flagReviewState.rewrites[id][editor.dataset.diff] = {start: d.script_start, end: d.script_end, original: d.script_original, text, scope};
+    const editorSave = (form) => {
+        const {id, item} = itemOf(form);
+        const text = form.querySelector('.flag-editor-text')?.value.replace(/\s+$/, '').replace(/^\s+/, '');
+        if (!item || !text) return null;
+        const scope = form.querySelector('.flag-rewrite-script')?.checked ? 'script' : 'spoken';
+        if (text === item.text) {
+            delete flagReviewState.rewrites[id];
+        } else {
+            flagReviewState.rewrites[id] = {all: {start: 0, end: item.text.length, original: item.text, text, scope}};
+        }
         flagReviewState.ticked.add(id);
         saveFlagSelection(jobId, id);
-        return {id, text, scope};
+        return {id, text, scope, changed: text !== item.text};
     };
-    panel.querySelectorAll('.flag-rewrite-save').forEach((button) => button.addEventListener('click', () => {
-        const editor = button.closest('.flag-rewrite-editor');
-        const saved = saveRewrite(editor);
-        if (!saved) return;
-        flagReviewState.notice = `#${saved.id} ticked for redo; ${saved.scope === 'script' ? 'the script will read' : 'it will say'} “${saved.text}”.`;
-        rerenderFlagReviewKeepingPlace(jobId, editor, false);
-    }));
-    panel.querySelectorAll('.flag-rewrite-now').forEach((button) => button.addEventListener('click', async () => {
-        const editor = button.closest('.flag-rewrite-editor');
-        const saved = saveRewrite(editor);
-        if (!saved) return;
-        button.disabled = true;
-        await startFlagRedo(jobId, [saved.id], false);
-        button.disabled = false;
-    }));
-    panel.querySelectorAll('.flag-rewrite-input').forEach((input) => input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') { event.preventDefault(); input.closest('.flag-rewrite-editor').querySelector('.flag-rewrite-now')?.click(); }
-        if (event.key === 'Escape') input.closest('.flag-rewrite-editor').querySelector('.flag-rewrite-cancel')?.click();
+    panel.querySelectorAll('.flag-edit-open').forEach((button) => button.addEventListener('click', () => {
+        const holder = button.closest('.flag-edit-saved');
+        const {item} = itemOf(button);
+        if (!holder || !item) return;
+        holder.outerHTML = flagPassageEditorFormHtml(item);
+        const form = panel.querySelector(`#flag-item-${CSS.escape(item.chunk_id)} .flag-editor`);
+        const area = form?.querySelector('.flag-editor-text');
+        if (area) {
+            area.focus();
+            const first = item.differences.find((d) => d.script_start !== null && d.script_start !== undefined);
+            if (first && !(flagReviewState.rewrites[item.chunk_id] || {}).all) area.setSelectionRange(first.script_start, first.script_end);
+        }
+        form?.querySelector('.flag-editor-cancel')?.addEventListener('click', () => rerenderFlagReviewKeepingPlace(jobId, form, false));
+        form?.querySelector('.flag-editor-save')?.addEventListener('click', () => {
+            const saved = editorSave(form);
+            if (!saved) return;
+            flagReviewState.notice = saved.changed
+                ? `#${saved.id} ticked for redo with your wording.` : `#${saved.id} ticked for redo (text unchanged).`;
+            rerenderFlagReviewKeepingPlace(jobId, form, false);
+        });
+        form?.querySelector('.flag-editor-now')?.addEventListener('click', async (event) => {
+            const saved = editorSave(form);
+            if (!saved) return;
+            event.target.disabled = true;
+            await startFlagRedo(jobId, [saved.id], false);
+            event.target.disabled = false;
+        });
+        area?.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); form.querySelector('.flag-editor-now')?.click(); }
+            if (event.key === 'Escape') { event.preventDefault(); form.querySelector('.flag-editor-cancel')?.click(); }
+        });
     }));
     panel.querySelectorAll('.flag-rewrite-remove').forEach((button) => button.addEventListener('click', () => {
         const {id} = itemOf(button);
-        delete (flagReviewState.rewrites[id] || {})[button.dataset.diff];
-        if (!Object.keys(flagReviewState.rewrites[id] || {}).length) delete flagReviewState.rewrites[id];
+        delete flagReviewState.rewrites[id];
         saveFlagSelection(jobId, id);
         rerenderFlagReviewKeepingPlace(jobId, button, false);
     }));

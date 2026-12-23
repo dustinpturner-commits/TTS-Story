@@ -2459,3 +2459,28 @@
 #chunk-review-modal .library-regen-progress-fill.is-indeterminate {
     animation: flag-indeterminate 1.2s linear infinite;
 }
+#chunk-review-modal .flag-edit-saved {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin: 6px 0 0 18px;
+}
+#chunk-review-modal .flag-editor {
+    margin: 8px 0 0;
+}
+#chunk-review-modal .flag-editor-text {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 8px;
+    font: inherit;
+    line-height: 1.5;
+    resize: vertical;
+}
+#chunk-review-modal .flag-editor-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-top: 6px;
+}

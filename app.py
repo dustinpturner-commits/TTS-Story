@@ -13393,7 +13393,7 @@ def apply_rewrites(text: str, rewrites: List[Dict[str, Any]]) -> str:
             raise ValueError("A rewrite's scope must be spoken or script.")
         start, end = int(rewrite.get("start")), int(rewrite.get("end"))
         replacement = str(rewrite.get("text") or "").strip()
-        if not (0 <= start < end <= len(text)) or not replacement or len(replacement) > 200:
+        if not (0 <= start < end <= len(text)) or not replacement or len(replacement) > 5000:
             raise ValueError("A rewrite is empty, too long or outside the passage.")
         if text[start:end] != str(rewrite.get("original") or ""):
             raise ValueError(f"The passage changed; “{rewrite.get('original')}” is no longer there.")

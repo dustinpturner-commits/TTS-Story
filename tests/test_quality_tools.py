@@ -472,3 +472,10 @@ def test_regenerated_passages_stay_reviewable_after_they_pass_the_check(app_modu
     assert (recent['chunk_id'], recent['check'], recent['heard']) == ('1-0', 'matches the script', 'Gold. Probably gold.')
     assert recent['previous_heard'] == 'Golf. Probably gold.' and recent['regenerated_at'] == '2026-12-22T21:10:20'
     assert recent['file_url'].startswith('/static/audio/book1/chapter_01/chunks/tts_chunk_000000.wav?take=')
+
+
+def test_a_whole_passage_edit_is_accepted(app_module):
+    text = '“Lake’s a day’s drive up. Lake, town, the lot. Up there.”'
+    edited = '“Lake’s a day’s drive up. Lake, town, the whole lot. Up there.”'
+    whole = {'start': 0, 'end': len(text), 'original': text, 'text': edited, 'scope': 'script'}
+    assert app_module.apply_rewrites(text, [whole]) == edited
