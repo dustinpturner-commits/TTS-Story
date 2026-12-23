@@ -72,6 +72,12 @@ def test_quality_pass_checks_then_stops_for_review(app_module, monkeypatch, tmp_
     app_module._run_quality_pass('book1', job, 'fake')
     state = app_module._quality_pass_state['book1']
     assert state['stage'] == 'review' and state['flagged'] == 1, state
+    assert state['kind'] == 'check' and state['checked_now'] == 3
+    assert state['message'].startswith('Quality pass finished: 3 passages checked now.') and 'Nothing was regenerated' in state['message']
+    # Run again with nothing changed: it says so instead of looking idle.
+    app_module._run_quality_pass('book1', job, 'fake')
+    state = app_module._quality_pass_state['book1']
+    assert state['checked_now'] == 0 and '0 passages checked now, 3 unchanged since the last check' in state['message']
     assert scheduled == []  # nothing is sent to a voice service before a person decides
     items = app_module.app.test_client().get('/api/library/book1/speech-check/review').get_json()['items']
     assert [i['chunk_id'] for i in items] == ['1-0']

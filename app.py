@@ -13351,17 +13351,28 @@ def _run_quality_pass(job_id: str, job_dir: Path, model: str) -> None:
     """Check pronunciation, then stop so a person can review the flags before anything is regenerated."""
     try:
         transcriber = speech_check.Transcriber(model)
-        _set_quality_pass(job_id, stage="check", message="Checking pronunciation…")
-        speech_check.check_job(job_dir, transcriber, progress=lambda done, total: _set_quality_pass(
-            job_id, message=(f"Checking pronunciation: {done} of {total}" if done else
-                         f"Loading the speech model, then checking {total} passages (about a minute)…")))
+        _set_quality_pass(job_id, kind="check", stage="check", message="Checking pronunciation…",
+                          check_done=0, check_total=None)
+
+        def progress(done: int, total: int) -> None:
+            _set_quality_pass(job_id, check_done=done, check_total=total, message=(
+                f"Checking pronunciation: {done} of {total}" if done else
+                f"Loading the speech model, then checking {total} passages (about a minute)…" if total else
+                "Every passage was already checked and none has changed since."))
+        results = speech_check.check_job(job_dir, transcriber, progress=progress)
+        with _quality_pass_lock:
+            checked_now = int((_quality_pass_state.get(job_id) or {}).get("check_done") or 0)
+        all_checked = sum(1 for entry in (results.get("chunks") or {}).values() if isinstance(entry, dict))
         items = _speech_check_review_items(job_id, job_dir)
         open_items = [i for i in items if i.get("decision") != "fine"]
         likely = sum(1 for i in open_items if i["verdict"] == speech_check.LIKELY)
-        _set_quality_pass(job_id, flagged=len(open_items), stage="review",
-                          message=(f"{len(open_items)} passages to review ({likely} likely mistakes). Listen, tick the "
-                                   "ones that sound wrong, then Redo ticked passages." if open_items else
-                                   "No passages to review. Nothing needs regenerating."))
+        checked_note = (f"{checked_now} passage{'' if checked_now == 1 else 's'} checked now"
+                        + (f", {all_checked - checked_now} unchanged since the last check" if all_checked > checked_now else ""))
+        _set_quality_pass(job_id, flagged=len(open_items), likely=likely, checked_now=checked_now, stage="review",
+                          message=(f"Quality pass finished: {checked_note}. {len(open_items)} passage"
+                                   f"{'' if len(open_items) == 1 else 's'} to review ({likely} likely "
+                                   f"mistake{'' if likely == 1 else 's'}). Nothing was regenerated." if open_items else
+                                   f"Quality pass finished: {checked_note}. Nothing to review, nothing needs regenerating."))
     except Exception as exc:
         logger.error("Quality pass failed for %s: %s", job_id, exc, exc_info=True)
         _set_quality_pass(job_id, stage="error", message=f"Quality pass stopped: {exc}")
@@ -13668,7 +13679,8 @@ def library_quality_pass(job_id):
         with _quality_pass_lock:
             if (_quality_pass_state.get(job_id) or {}).get("running"):
                 return jsonify({"success": True, **_quality_pass_state[job_id]})
-            _quality_pass_state[job_id] = {"running": True, "stage": "start", "message": "Starting…",
+            _quality_pass_state[job_id] = {"running": True, "kind": "check", "stage": "start",
+                                           "message": "Starting the quality pass…",
                                            "started_at": datetime.now().isoformat()}
         model = str(load_config().get("speech_check_model") or speech_check.DEFAULT_MODEL)
         threading.Thread(target=_run_quality_pass, args=(job_id, job_dir, model),

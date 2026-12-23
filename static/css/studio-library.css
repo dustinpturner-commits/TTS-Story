@@ -2452,3 +2452,10 @@
 }
 #chunk-review-modal .flag-check-ok { color: #8cc58c; }
 #chunk-review-modal .flag-check-open { color: #d98a72; }
+@keyframes flag-indeterminate {
+    from { margin-left: -30%; }
+    to { margin-left: 100%; }
+}
+#chunk-review-modal .library-regen-progress-fill.is-indeterminate {
+    animation: flag-indeterminate 1.2s linear infinite;
+}

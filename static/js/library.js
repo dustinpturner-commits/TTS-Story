@@ -3252,9 +3252,42 @@ async function openFlagReviewAt(jobId, chunkId, play, preferRecent) {
 }
 const REDO_STATUS_LABELS = {queued: 'waiting', running: 'generating…', completed: 'done', failed: 'failed', paused: 'paused (limit)', cancelled: 'stopped'};
 
+function renderCheckProgress(jobId, state, box) {
+    if (redoProgressDismissed[jobId] === String(state.started_at)) {
+        box.hidden = true;
+        return;
+    }
+    const finished = !state.running;
+    const total = state.check_total;
+    const done = state.check_done || 0;
+    const percent = finished ? 100 : (total ? Math.round((done / total) * 100) : 0);
+    const when = state.finished_at ? flagTakeTime(state.finished_at) : '';
+    box.innerHTML = `
+        <div class="redo-progress-head">
+            <strong>${finished ? (state.stage === 'error' ? 'Quality pass stopped' : `Quality pass finished${when ? ` at ${escapeHtml(when)}` : ''}`) : 'Quality pass running…'}</strong>
+            ${finished ? '' : `<span>${total ? `${done} of ${total}` : 'starting'}</span>`}
+            ${finished && state.stage === 'review' && state.flagged ? '<button type="button" class="btn btn-secondary btn-xs" id="check-progress-open">Open Review flagged</button>' : ''}
+            ${finished ? '<button type="button" class="btn btn-ghost btn-xs" id="redo-progress-dismiss">Dismiss</button>' : ''}
+        </div>
+        <div class="library-regen-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+            <div class="library-regen-progress-fill${!finished && !total ? ' is-indeterminate' : ''}" style="width:${!finished && !total ? 30 : percent}%"></div>
+        </div>
+        <div class="redo-result">${escapeHtml(state.message || '')}</div>`;
+    box.hidden = false;
+    box.querySelector('#check-progress-open')?.addEventListener('click', () => loadFlagReview(jobId, true));
+    box.querySelector('#redo-progress-dismiss')?.addEventListener('click', () => {
+        redoProgressDismissed[jobId] = String(state.started_at);
+        box.hidden = true;
+    });
+}
+
 function renderRedoProgress(jobId, state) {
     const box = document.getElementById('redo-progress');
     if (!box) return;
+    if (state && state.kind === 'check') {
+        renderCheckProgress(jobId, state, box);
+        return;
+    }
     const passages = state && state.kind === 'redo' ? (state.passages || []) : [];
     if (!passages.length || redoProgressDismissed[jobId] === String(state.started_at)) {
         box.hidden = true;
@@ -3306,7 +3339,12 @@ async function runQualityPass(jobId, start) {
             return;
         }
         if (status && state.message) status.textContent = state.message;
-        if (button) button.disabled = Boolean(state.running);
+        if (button) {
+            button.disabled = Boolean(state.running);
+            button.textContent = state.running
+                ? (state.kind === 'redo' ? 'Regenerating…' : 'Quality pass running…')
+                : 'Start automatic quality pass';
+        }
         renderRedoProgress(jobId, state);
         if (state.running && chunkReviewModalJobId === jobId) {
             setTimeout(() => runQualityPass(jobId, false), 3000);
