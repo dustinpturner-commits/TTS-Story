@@ -2838,9 +2838,10 @@ function flagItemHtml(item) {
     return `<div class="flag-item${fine ? ' flag-item-fine' : ''}" id="flag-item-${libraryEscapeAttr(item.chunk_id)}" data-chunk-id="${libraryEscapeAttr(item.chunk_id)}">
         <div class="flag-item-head">
             <label class="flag-tick"><input type="checkbox" class="flag-redo" ${ticked ? 'checked' : ''} ${fine ? 'disabled' : ''}> Redo</label>
+            <button type="button" class="btn btn-ghost btn-xs flag-fine">${fine ? 'Undo “sounds right”' : 'Sounds right'}</button>
+            <audio class="flag-audio" controls preload="none" src="${libraryEscapeAttr(item.file_url)}"></audio>
             <span class="flag-id" title="Passage ID (chapter-passage); it stays the same in every group">#${escapeHtml(item.chunk_id)}</span>
             <span class="flag-where">${escapeHtml(item.chapter || '')}</span>
-            <button type="button" class="btn btn-ghost btn-xs flag-fine">${fine ? 'Undo “sounds right”' : 'Sounds right'}</button>
         </div>
         ${flagNeighbourHtml('Before', item.previous, item)}
         <div class="flag-passage flag-passage-this"><span class="flag-label">Script</span>
@@ -2848,7 +2849,6 @@ function flagItemHtml(item) {
         <div class="flag-passage flag-passage-heard"><span class="flag-label">Heard</span>
             <span>${item.status === 'error' ? `Could not check this passage: ${escapeHtml(item.error || '')}` : flagSegmentsHtml(item.heard_marked, 'heard')}</span></div>
         ${flagNeighbourHtml('After', item.next, item)}
-        <audio class="flag-audio" controls preload="none" src="${libraryEscapeAttr(item.file_url)}"></audio>
         <ul class="flag-changes">${changes}</ul>
     </div>`;
 }

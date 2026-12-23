@@ -2253,12 +2253,12 @@
 }
 #chunk-review-modal .flag-item-head {
     display: flex;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
     align-items: center;
     margin-bottom: 6px;
 }
 #chunk-review-modal .flag-where {
-    flex: 1;
     color: var(--st-text-3, inherit);
 }
 #chunk-review-modal .flag-passage {
@@ -2300,8 +2300,9 @@
     border: 1px dashed var(--st-accent, #e2a04f);
 }
 #chunk-review-modal .flag-audio {
-    width: 100%;
-    margin: 6px 0 2px;
+    width: 300px;
+    max-width: 100%;
+    height: 32px;
 }
 #chunk-review-modal .flag-changes {
     margin: 4px 0 0;
