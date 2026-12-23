@@ -2926,6 +2926,14 @@ function recentItemHtml(item) {
     </div>`;
 }
 
+// Groups keep whatever open/closed state the reader gave them while they
+// work through the list; only the first drawing uses the defaults.
+const flagGroupState = {};
+
+function flagGroupOpen(key, fallback) {
+    return key in flagGroupState ? flagGroupState[key] : fallback;
+}
+
 function renderFlagReview(jobId) {
     const panel = document.getElementById('flag-review');
     const data = flagReviewState.data;
@@ -2940,19 +2948,19 @@ function renderFlagReview(jobId) {
     const sections = groups.map(([key, title, note]) => {
         const items = open_items.filter((item) => item.verdict === key);
         if (!items.length) return '';
-        return `<details class="flag-group" ${key !== 'fine' ? 'open' : ''}>
+        return `<details class="flag-group" data-group="${key}" ${flagGroupOpen(key, key !== 'fine') ? 'open' : ''}>
             <summary><strong>${title}</strong> (${items.length})</summary>
             <p class="flag-note">${note}</p>${items.map(flagItemHtml).join('')}</details>`;
     }).join('');
     const recent = data.recent || [];
     const recentSection = recent.length
-        ? `<details class="flag-group flag-group-recent" open>
+        ? `<details class="flag-group flag-group-recent" data-group="recent" ${flagGroupOpen('recent', true) ? 'open' : ''}>
             <summary><strong>Recently regenerated</strong> (${recent.length})</summary>
             <p class="flag-note">Every passage regenerated in this book, newest first, whatever the check found. Play each to make sure it sounds right.</p>
             ${recent.map(recentItemHtml).join('')}</details>`
         : '';
     const fineSection = fineItems.length
-        ? `<details class="flag-group"><summary><strong>Marked as sounding right</strong> (${fineItems.length})</summary>${fineItems.map(flagItemHtml).join('')}</details>`
+        ? `<details class="flag-group" data-group="marked" ${flagGroupOpen('marked', false) ? 'open' : ''}><summary><strong>Marked as sounding right</strong> (${fineItems.length})</summary>${fineItems.map(flagItemHtml).join('')}</details>`
         : '';
     panel.innerHTML = `
         <div class="flag-toolbar">
@@ -2988,6 +2996,9 @@ function updateFlagRedoButton() {
 }
 
 function wireFlagReview(jobId, panel) {
+    panel.querySelectorAll('details.flag-group[data-group]').forEach((group) => group.addEventListener('toggle', () => {
+        flagGroupState[group.dataset.group] = group.open;
+    }));
     const audios = Array.from(panel.querySelectorAll('.flag-item:not(.flag-item-fine) .flag-audio:not(.flag-audio-previous)'));
     panel.querySelectorAll('.flag-audio-previous').forEach((audio) => audio.addEventListener('play', () => {
         panel.querySelectorAll('.flag-audio').forEach((other) => { if (other !== audio) other.pause(); });
