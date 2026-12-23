@@ -2415,3 +2415,19 @@
     color: var(--st-text-2, inherit);
 }
 #chunk-review-modal .redo-paused { border-style: dashed; border-color: var(--st-accent, #e2a04f); }
+#chunk-review-modal .redo-listen {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+#chunk-review-modal .redo-listen:hover {
+    color: var(--st-text-strong, inherit);
+    text-decoration: underline;
+}
+#chunk-review-modal .flag-item-focus {
+    outline: 2px solid var(--st-accent, #e2a04f);
+    outline-offset: 2px;
+}

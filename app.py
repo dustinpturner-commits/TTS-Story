@@ -13393,9 +13393,12 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
         _rebuild_library_all(job_id)
         failed_note = (f", {failed} failed" if to_fix and failed else "") + \
             (f", {cancelled} stopped" if to_fix and cancelled else "")
+        regenerated = sum(1 for state in states if state == "completed") if to_fix else 0
+        listen = (f", {len(still)} still flagged (click ▶ Listen on each to hear it)" if still
+                  else ", all now match the script")
         _set_quality_pass(job_id, stage="done", message=(
-            f"Done: {sum(1 for state in states if state == 'completed') if to_fix else 0} passages regenerated{failed_note}, {len(still)} still flagged "
-            "(listen to these in Review flagged), book rebuilt."))
+            f"Done: {regenerated} passage{'' if regenerated == 1 else 's'} regenerated{failed_note}{listen}; "
+            "book rebuilt."))
     except Exception as exc:
         logger.error("Redo failed for %s: %s", job_id, exc, exc_info=True)
         _set_quality_pass(job_id, stage="error", message=f"Redo stopped: {exc}")

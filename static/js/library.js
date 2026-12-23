@@ -3144,6 +3144,22 @@ async function postFlagReview(jobId, action, body) {
 }
 
 const redoProgressDismissed = {};
+
+// Open Review flagged at one passage: expand its group, bring it into view and play it.
+async function openFlagReviewAt(jobId, chunkId, play) {
+    await loadFlagReview(jobId, true);
+    const item = document.getElementById(`flag-item-${chunkId}`);
+    if (!item) {
+        flagReviewState.notice = `#${chunkId} is no longer flagged.`;
+        renderFlagReview(jobId);
+        return;
+    }
+    item.closest('details')?.setAttribute('open', '');
+    item.scrollIntoView({block: 'center', behavior: 'smooth'});
+    item.classList.add('flag-item-focus');
+    setTimeout(() => item.classList.remove('flag-item-focus'), 2500);
+    if (play) item.querySelector('.flag-audio')?.play().catch(() => {});
+}
 const REDO_STATUS_LABELS = {queued: 'waiting', running: 'generating…', completed: 'done', failed: 'failed', paused: 'paused (limit)', cancelled: 'stopped'};
 
 function renderRedoProgress(jobId, state) {
@@ -3162,6 +3178,11 @@ function renderRedoProgress(jobId, state) {
         let cls = p.status;
         if (p.status === 'completed' && p.still_flagged === true) { label = 'done · still flagged, listen'; cls = 'still'; }
         if (p.status === 'completed' && p.still_flagged === false) { label = 'done · now matches the script'; cls = 'clean'; }
+        const listen = p.status === 'completed' && p.still_flagged === true;
+        if (listen) {
+            return `<li class="redo-chip redo-${cls}"><button type="button" class="redo-listen" data-chunk-id="${libraryEscapeAttr(p.chunk_id)}"
+                title="Open this passage in Review flagged and play it"><strong>#${escapeHtml(p.chunk_id)}</strong> still flagged · ▶ Listen</button></li>`;
+        }
         return `<li class="redo-chip redo-${cls}" title="${libraryEscapeAttr(p.error || '')}"><strong>#${escapeHtml(p.chunk_id)}</strong> ${escapeHtml(label)}</li>`;
     }).join('');
     box.innerHTML = `
@@ -3176,6 +3197,9 @@ function renderRedoProgress(jobId, state) {
         <ul class="redo-chips">${chips}</ul>
         ${finished ? `<div class="redo-result">${escapeHtml(state.message || '')}</div>` : ''}`;
     box.hidden = false;
+    box.querySelectorAll('.redo-listen').forEach((button) => button.addEventListener('click', () => {
+        openFlagReviewAt(jobId, button.dataset.chunkId, true);
+    }));
     box.querySelector('#redo-progress-dismiss')?.addEventListener('click', () => {
         redoProgressDismissed[jobId] = String(state.started_at);
         box.hidden = true;
