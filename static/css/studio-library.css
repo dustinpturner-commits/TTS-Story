@@ -2378,3 +2378,39 @@
 #chunk-review-modal .flag-ignore-remove:hover {
     color: var(--st-text-strong, inherit);
 }
+#chunk-review-modal .redo-progress {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--st-accent, #e2a04f);
+    border-radius: 8px;
+    font-size: 13px;
+}
+#chunk-review-modal .redo-progress-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    margin-bottom: 8px;
+}
+#chunk-review-modal .redo-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+}
+#chunk-review-modal .redo-chip {
+    padding: 2px 8px;
+    border-radius: 12px;
+    border: 1px solid var(--st-border-strong, #3a352f);
+    color: var(--st-text-2, inherit);
+}
+#chunk-review-modal .redo-running { border-color: var(--st-accent, #e2a04f); }
+#chunk-review-modal .redo-clean { border-color: #6fae6f; }
+#chunk-review-modal .redo-still,
+#chunk-review-modal .redo-failed { border-color: #d0694f; }
+#chunk-review-modal .redo-result {
+    margin-top: 8px;
+    color: var(--st-text-2, inherit);
+}

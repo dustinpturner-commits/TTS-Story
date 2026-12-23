@@ -508,6 +508,9 @@ def review_items(job_dir: Path, chunks: List[Dict[str, Any]],
             continue
         chunk_id = str(chunk.get("id"))
         decision = decisions.get(chunk_id) or {}
+        choice = (results.get("selection") or {}).get(chunk_id) or {}
+        if choice.get("fingerprint") != entry.get("fingerprint"):
+            choice = {}  # a new take resets the choice
         rel = str(chunk.get("relative_file") or "")
         items.append({
             "chunk_id": chunk_id,
@@ -521,6 +524,8 @@ def review_items(job_dir: Path, chunks: List[Dict[str, Any]],
             "verdict": verdict(differences, len(spoken[index]), entry.get("status") or "mismatch"),
             "decision": decision.get("decision") if decision.get("fingerprint") == entry.get("fingerprint") else None,
             "relative_file": rel,
+            "redo_choice": choice.get("redo"),
+            "rewrites": choice.get("rewrites") or [],
             "script_marked": marked.get("script") or [{"text": chunk.get("text") or ""}],
             "heard_marked": marked.get("heard") or [{"text": entry.get("heard") or ""}],
             "previous": previous_passage,
@@ -553,6 +558,22 @@ def set_decision(job_dir: Path, chunk: Dict[str, Any], decision: Optional[str]) 
             decisions[str(chunk.get("id"))] = {"decision": decision, "fingerprint": fingerprint}
         else:
             decisions.pop(str(chunk.get("id")), None)
+    _update_results(job_dir, change)
+
+
+def set_selection(job_dir: Path, chunk: Dict[str, Any], redo: Optional[bool],
+                  rewrites: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Remember whether a person ticked a passage for redo, and any "say it as" words."""
+    path = Path(job_dir) / str(chunk.get("relative_file") or "").replace("\\", "/")
+    fingerprint = _fingerprint(path)
+
+    def change(results):
+        selection = results.setdefault("selection", {})
+        if redo is None and not rewrites:
+            selection.pop(str(chunk.get("id")), None)
+        else:
+            selection[str(chunk.get("id"))] = {"redo": redo, "rewrites": list(rewrites or []),
+                                               "fingerprint": fingerprint}
     _update_results(job_dir, change)
 
 

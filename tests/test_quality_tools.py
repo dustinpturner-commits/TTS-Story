@@ -106,6 +106,8 @@ def test_redo_regenerates_only_ticked_passages_rechecks_and_rebuilds(app_module,
     state = app_module._quality_pass_state['book1']
     assert state['stage'] == 'done', state
     assert scheduled == ['1-0'] and state['regenerated'] == 1 and state['still_flagged'] == 0
+    assert state['kind'] == 'redo'
+    assert state['passages'] == [{'chunk_id': '1-0', 'status': 'completed', 'error': None, 'still_flagged': False}]
     assert (job / 'full_story.mp3').exists()
 
 
@@ -278,3 +280,27 @@ def test_words_not_to_check_clear_existing_flags_in_every_view(app_module, monke
     assert client.get('/api/library/book1/speech-check').get_json()['summary']['mismatch'] == 0
     assert client.post('/api/speech-check/ignore-words', json={'remove': 'GOLD'}).get_json()['words'] == []
     assert len(client.get('/api/library/book1/speech-check/review').get_json()['items']) == 1
+
+
+def test_redo_ticks_and_rewrites_are_remembered_until_a_new_take(app_module, monkeypatch, tmp_path):
+    job = make_book(tmp_path)
+    FakeTranscriber.heard = {'tts_chunk_000000.wav': ['Golf. Probably gold.'],
+                             'tts_chunk_000001.wav': ['No.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    speech_check.check_job(job, FakeTranscriber())
+    client = app_module.app.test_client()
+    item = client.get('/api/library/book1/speech-check/review').get_json()['items'][0]
+    assert item['redo_choice'] is None
+    d = item['differences'][0]
+    rewrite = {'start': d['script_start'], 'end': d['script_end'], 'original': d['script_original'], 'text': 'Gohld'}
+    assert client.post('/api/library/book1/speech-check/selection',
+                       json={'chunk_id': '1-0', 'redo': False, 'rewrites': [rewrite]}).get_json()['success']
+    item = client.get('/api/library/book1/speech-check/review').get_json()['items'][0]
+    assert item['redo_choice'] is False and item['rewrites'] == [rewrite]
+    path = job / 'chapter_01' / 'chunks' / 'tts_chunk_000000.wav'
+    os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 5))
+    speech_check.check_job(job, FakeTranscriber())
+    item = client.get('/api/library/book1/speech-check/review').get_json()['items'][0]
+    assert item['redo_choice'] is None and item['rewrites'] == []
+    bad = {**rewrite, 'original': 'Lead'}
+    assert client.post('/api/library/book1/speech-check/selection',
+                       json={'chunk_id': '1-0', 'redo': True, 'rewrites': [bad]}).status_code == 400

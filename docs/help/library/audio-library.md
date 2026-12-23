@@ -47,7 +47,8 @@ At the top of chunk review:
   - **Accept “kress” for “cress” in this book** when only the checker spells a name differently;
   - **Say it as…** to type how the voice should say the highlighted words (for example a respelled name). Only the redo uses this; the script text stays as written.
   - **Don't check "Cress"** to add a word to **Words not to check** (Settings → Audio & generation). The check never flags those script words again, in any book, and passages already checked are cleared at once. Edit or remove words in Settings.
-- **Redo ticked passages** asks before it starts and says how many requests a cloud voice will use (at most 50 at a time). It regenerates only the ticked passages, checks the new takes and rebuilds the book.
+- **Regenerate only the N ticked passages** lists the passage IDs and asks before it starts (with a cloud voice, one request each; at most 50 at a time). Only those passages are regenerated: they are checked again and the book is rebuilt. Ticks and **Say it as…** words are saved as you click, so they are still there after you close the review or restart TTS-Story; a passage's choices reset when it gets a new take.
+- While it runs, a box at the top of Chunk review shows each passage as waiting, generating, done or failed, then whether it now matches the script or is still flagged. This work does not appear in the Queue tab.
 - **Preview first minute** builds about a minute of the first chapter with the book's current pause, loudness and speed settings, so you can hear a change before rebuilding.
 
 Each speaker's panel has **Speed when the book is built**: speeds that speaker up or down when chapters are built, without changing pitch and without regenerating. It is saved for this book only. If the voice was generated at a speed other than 1, **Undo voice speed** sets the value that cancels it.

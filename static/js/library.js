@@ -2642,6 +2642,7 @@ function renderChunkReviewModal(data) {
             <span id="quality-pass-status" class="speech-check-status" role="status"></span>
             <audio id="build-preview-audio" controls hidden></audio>
         </div>
+        <section id="redo-progress" class="redo-progress" hidden aria-live="polite"></section>
         <section id="flag-review" class="flag-review" hidden aria-label="Review flagged passages"></section>
         <div class="bulk-speaker-section">
             <div class="bulk-speaker-header">
@@ -2768,14 +2769,22 @@ async function loadFlagReview(jobId, open) {
             flagReviewState.notice = '';
         }
         flagReviewState.data = data;
-        const present = new Set(data.items.map((item) => item.chunk_id));
-        flagReviewState.ticked.forEach((id) => { if (!present.has(id)) flagReviewState.ticked.delete(id); });
-        Object.keys(flagReviewState.rewrites).forEach((id) => { if (!present.has(id)) delete flagReviewState.rewrites[id]; });
-        if (!flagReviewState.initialised) {
-            data.items.filter((item) => item.verdict === 'likely' && item.decision !== 'fine')
-                .forEach((item) => flagReviewState.ticked.add(item.chunk_id));
-            flagReviewState.initialised = true;
-        }
+        // The server remembers each passage's tick and "say it as" words; a passage
+        // nobody has decided on yet starts ticked only when it is a likely mistake.
+        flagReviewState.ticked = new Set();
+        flagReviewState.rewrites = {};
+        data.items.forEach((item) => {
+            if (item.decision === 'fine') return;
+            const ticked = item.redo_choice === true || (item.redo_choice == null && item.verdict === 'likely');
+            if (ticked) flagReviewState.ticked.add(item.chunk_id);
+            (item.rewrites || []).forEach((rewrite) => {
+                const index = item.differences.findIndex((d) => d.script_start === rewrite.start);
+                if (index >= 0) {
+                    flagReviewState.rewrites[item.chunk_id] = flagReviewState.rewrites[item.chunk_id] || {};
+                    flagReviewState.rewrites[item.chunk_id][index] = rewrite;
+                }
+            });
+        });
         const open_items = data.items.filter((item) => item.decision !== 'fine');
         if (button) {
             button.hidden = data.items.length === 0;
@@ -2908,8 +2917,9 @@ function updateFlagRedoButton() {
     if (!button || !data) return;
     const count = flagReviewState.ticked.size;
     button.disabled = count === 0;
-    button.textContent = count === 0 ? 'Redo ticked passages'
-        : `Redo ${count} ticked passage${count === 1 ? '' : 's'}${data.cloud ? ` (${count} request${count === 1 ? '' : 's'} to the voice service)` : ''}`;
+    button.textContent = count === 0 ? 'Regenerate ticked passages (none ticked)'
+        : `Regenerate only the ${count} ticked passage${count === 1 ? '' : 's'}${data.cloud ? ` · ${count} request${count === 1 ? '' : 's'}` : ''}`;
+    button.title = 'Only the passages with Redo ticked are sent to the voice service. Nothing else in the book is regenerated.';
 }
 
 function wireFlagReview(jobId, panel) {
@@ -2935,6 +2945,7 @@ function wireFlagReview(jobId, panel) {
         const id = box.closest('.flag-item')?.dataset.chunkId;
         if (!id) return;
         if (box.checked) flagReviewState.ticked.add(id); else flagReviewState.ticked.delete(id);
+        saveFlagSelection(jobId, id);
         flagReviewState.notice = box.checked ? `#${id} ticked for redo.` : `#${id} unticked; it will not be redone.`;
         const notice = panel.querySelector('.flag-notice');
         if (notice) notice.textContent = flagReviewState.notice;
@@ -2999,6 +3010,7 @@ function wireFlagReview(jobId, panel) {
         flagReviewState.rewrites[id] = flagReviewState.rewrites[id] || {};
         flagReviewState.rewrites[id][editor.dataset.diff] = {start: d.script_start, end: d.script_end, original: d.script_original, text};
         flagReviewState.ticked.add(id);
+        saveFlagSelection(jobId, id);
         flagReviewState.notice = `#${item.chunk_id} ticked for redo; it will say “${text}”.`;
         rerenderFlagReviewKeepingPlace(jobId, editor, false);
     };
@@ -3011,6 +3023,7 @@ function wireFlagReview(jobId, panel) {
         const {id} = itemOf(button);
         delete (flagReviewState.rewrites[id] || {})[button.dataset.diff];
         if (!Object.keys(flagReviewState.rewrites[id] || {}).length) delete flagReviewState.rewrites[id];
+        saveFlagSelection(jobId, id);
         rerenderFlagReviewKeepingPlace(jobId, button, false);
     }));
     panel.querySelectorAll('.flag-ignore-remove').forEach((button) => button.addEventListener('click', async () => {
@@ -3058,7 +3071,11 @@ function wireFlagReview(jobId, panel) {
             return;
         }
         const cost = data.cloud ? `\n\nThis sends ${ids.length} request${ids.length === 1 ? '' : 's'} to the voice service.` : '';
-        if (!window.confirm(`Regenerate ${ids.length} ticked passage${ids.length === 1 ? '' : 's'}?${cost}\n\nThe new takes are checked again and the book is rebuilt.`)) return;
+        const listed = ids.map((id) => {
+            const words = Object.values(flagReviewState.rewrites[id] || {}).map((r) => ` (say “${r.text}”)`).join('');
+            return `#${id}${words}`;
+        }).join('\n');
+        if (!window.confirm(`Regenerate only these ${ids.length} passage${ids.length === 1 ? '' : 's'}?\n\n${listed}${cost}\n\nNothing else is regenerated. The new takes are checked again and the book is rebuilt. Progress shows at the top of Chunk review.`)) return;
         const status = document.getElementById('quality-pass-status');
         try {
             const response = await fetch(`/api/library/${jobId}/speech-check/redo`, {method: 'POST',
@@ -3067,10 +3084,10 @@ function wireFlagReview(jobId, panel) {
                         .map((id) => [id, Object.values(flagReviewState.rewrites[id])]))})});
             const state = await response.json();
             if (!response.ok || !state.success) throw new Error(state.error || 'Redo failed to start');
-            flagReviewState.ticked.clear();
-            flagReviewState.rewrites = {};
             panel.hidden = true;
             if (status) { status.textContent = state.message || 'Starting…'; status.dataset.wasRunning = '1'; }
+            renderRedoProgress(jobId, state);
+            document.getElementById('redo-progress')?.scrollIntoView({block: 'center'});
             runQualityPass(jobId, false);
         } catch (error) {
             alert(error.message);
@@ -3108,6 +3125,11 @@ async function rerenderFlagReviewKeepingPlace(jobId, fromEl, reload) {
     if (target && scroller) scroller.scrollTop += target.getBoundingClientRect().top - oldTop;
 }
 
+function saveFlagSelection(jobId, id) {
+    const rewrites = Object.values(flagReviewState.rewrites[id] || {});
+    return postFlagReview(jobId, 'selection', {chunk_id: id, redo: flagReviewState.ticked.has(id), rewrites});
+}
+
 async function postFlagReview(jobId, action, body) {
     try {
         const response = await fetch(`/api/library/${jobId}/speech-check/${action}`, {method: 'POST',
@@ -3119,6 +3141,45 @@ async function postFlagReview(jobId, action, body) {
         alert(error.message);
         return false;
     }
+}
+
+const redoProgressDismissed = {};
+const REDO_STATUS_LABELS = {queued: 'waiting', running: 'generating…', completed: 'done', failed: 'failed'};
+
+function renderRedoProgress(jobId, state) {
+    const box = document.getElementById('redo-progress');
+    if (!box) return;
+    const passages = state && state.kind === 'redo' ? (state.passages || []) : [];
+    if (!passages.length || redoProgressDismissed[jobId] === String(state.started_at)) {
+        box.hidden = true;
+        return;
+    }
+    const done = passages.filter((p) => p.status === 'completed' || p.status === 'failed').length;
+    const percent = Math.round((done / passages.length) * 100);
+    const finished = !state.running;
+    const chips = passages.map((p) => {
+        let label = REDO_STATUS_LABELS[p.status] || p.status;
+        let cls = p.status;
+        if (p.status === 'completed' && p.still_flagged === true) { label = 'done · still flagged, listen'; cls = 'still'; }
+        if (p.status === 'completed' && p.still_flagged === false) { label = 'done · now matches the script'; cls = 'clean'; }
+        return `<li class="redo-chip redo-${cls}" title="${libraryEscapeAttr(p.error || '')}"><strong>#${escapeHtml(p.chunk_id)}</strong> ${escapeHtml(label)}</li>`;
+    }).join('');
+    box.innerHTML = `
+        <div class="redo-progress-head">
+            <strong>${finished ? 'Regeneration finished' : 'Regenerating ticked passages'}</strong>
+            <span>${done} of ${passages.length}${finished ? '' : ` · ${escapeHtml(state.message || '')}`}</span>
+            ${finished ? '<button type="button" class="btn btn-ghost btn-xs" id="redo-progress-dismiss">Dismiss</button>' : ''}
+        </div>
+        <div class="library-regen-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+            <div class="library-regen-progress-fill" style="width:${finished ? 100 : percent}%"></div>
+        </div>
+        <ul class="redo-chips">${chips}</ul>
+        ${finished ? `<div class="redo-result">${escapeHtml(state.message || '')}</div>` : ''}`;
+    box.hidden = false;
+    box.querySelector('#redo-progress-dismiss')?.addEventListener('click', () => {
+        redoProgressDismissed[jobId] = String(state.started_at);
+        box.hidden = true;
+    });
 }
 
 async function runQualityPass(jobId, start) {
@@ -3133,6 +3194,7 @@ async function runQualityPass(jobId, start) {
         }
         if (status && state.message) status.textContent = state.message;
         if (button) button.disabled = Boolean(state.running);
+        renderRedoProgress(jobId, state);
         if (state.running && chunkReviewModalJobId === jobId) {
             setTimeout(() => runQualityPass(jobId, false), 3000);
         } else if (!start && state.stage === 'review' && status && status.dataset.wasRunning === '1') {

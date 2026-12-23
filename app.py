@@ -13279,7 +13279,8 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
         by_id = {str(c.get("id")): c for c in meta.get("chunks") or []}
         to_fix = [by_id[cid] for cid in chunk_ids if cid in by_id]
         if to_fix:
-            _set_quality_pass(job_id, stage="regenerate", message=f"Regenerating {len(to_fix)} ticked passages…")
+            _set_quality_pass(job_id, stage="regenerate", message=f"Regenerating {len(to_fix)} ticked passages…",
+                          kind="redo", passages=[{"chunk_id": str(c.get("id")), "status": "queued"} for c in to_fix])
             with app.test_request_context(method="POST"):
                 restore = restore_library_item_to_review(job_id)
             restore_response = restore[0] if isinstance(restore, tuple) else restore
@@ -13299,8 +13300,12 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
                 with queue_lock:
                     tasks = (jobs.get(job_id) or {}).get("regen_tasks") or {}
                     states = [tasks.get(str(c.get("id")), {}).get("status") for c in to_fix]
+                    errors = [tasks.get(str(c.get("id")), {}).get("error") for c in to_fix]
                 done = sum(1 for state in states if state in {"completed", "failed"})
-                _set_quality_pass(job_id, message=f"Regenerating ticked passages: {done} of {len(to_fix)}")
+                _set_quality_pass(job_id, message=f"Regenerating ticked passages: {done} of {len(to_fix)}",
+                                  passages=[{"chunk_id": str(c.get("id")), "status": state or "queued",
+                                             "error": (str(err)[:200] if err else None)}
+                                            for c, state, err in zip(to_fix, states, errors)])
                 if done == len(to_fix):
                     break
                 time.sleep(2)
@@ -13312,6 +13317,12 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
         redone = {str(c.get("id")) for c in to_fix}
         still = [i for i in _speech_check_review_items(job_id, job_dir)
                  if i["chunk_id"] in redone and i.get("decision") != "fine"]
+        still_ids = {i["chunk_id"] for i in still}
+        with _quality_pass_lock:
+            passages = (_quality_pass_state.get(job_id) or {}).get("passages") or []
+            for passage in passages:
+                if passage.get("status") == "completed":
+                    passage["still_flagged"] = passage["chunk_id"] in still_ids
         _set_quality_pass(job_id, still_flagged=len(still), stage="rebuild", message="Rebuilding chapters…")
         _rebuild_library_all(job_id)
         failed_note = f", {failed} failed" if to_fix and failed else ""
@@ -13363,6 +13374,29 @@ def library_speech_check_decision(job_id):
         speech_check.set_decision(job_dir, chunk, decision)
     except OSError as exc:
         return jsonify({"success": False, "error": f"Could not save: {exc}"}), 500
+    return jsonify({"success": True})
+
+
+@app.route('/api/library/<job_id>/speech-check/selection', methods=['POST'])
+def library_speech_check_selection(job_id):
+    """Remember a passage's Redo tick and "say it as" words between visits."""
+    job_dir = _book_dir_or_none(job_id)
+    if not job_dir:
+        return jsonify({"success": False, "error": "No chunk data available for this item"}), 404
+    data = request.get_json(silent=True) or {}
+    meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
+    chunk = next((c for c in meta.get("chunks") or [] if str(c.get("id")) == str(data.get("chunk_id"))), None)
+    if not chunk:
+        return jsonify({"success": False, "error": "Unknown passage."}), 400
+    redo = data.get("redo")
+    rewrites = data.get("rewrites") or []
+    try:
+        if redo not in (True, False, None) or not isinstance(rewrites, list):
+            raise ValueError("Bad selection.")
+        apply_rewrites(str(chunk.get("text") or ""), rewrites)
+        speech_check.set_selection(job_dir, chunk, redo, rewrites)
+    except (TypeError, ValueError, OSError) as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     return jsonify({"success": True})
 
 
