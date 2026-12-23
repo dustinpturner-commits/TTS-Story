@@ -3013,7 +3013,8 @@ function wireFlagReview(jobId, panel) {
             flagReviewState.notice = decision
                 ? `#${item.chunk_id} moved to “Marked as sounding right” (at the bottom).`
                 : `#${item.chunk_id} moved back to the list to review.`;
-            await rerenderFlagReviewKeepingPlace(jobId, button, true);
+            // The passage moves to another group; bring the next one up in its place.
+            await rerenderFlagReviewKeepingPlace(jobId, button, true, Boolean(decision));
         } else {
             button.disabled = false;
         }
@@ -3148,74 +3149,40 @@ function flagScrollParent(el) {
 }
 
 // Re-draw the list without moving what the reader was looking at: the clicked
-// passage stays put, or, if it left the list, the next one takes its place.
-async function rerenderFlagReviewKeepingPlace(jobId, fromEl, reload) {
+// passage stays put, or, if it left the list (or ``skipSelf``), the next one
+// in reading order takes its place and gets focus.
+function flagItemVisible(el) {
+    if (!el || !el.getClientRects().length) return false;
+    for (let node = el.parentElement; node; node = node.parentElement) {
+        if (node.tagName === 'DETAILS' && !node.open) return false;
+    }
+    return true;
+}
+
+async function rerenderFlagReviewKeepingPlace(jobId, fromEl, reload, skipSelf) {
     const panel = document.getElementById('flag-review');
     const item = fromEl?.closest('.flag-item');
     const candidates = [];
-    if (item) {
-        candidates.push(item.id);
-        for (let next = item.nextElementSibling; next; next = next.nextElementSibling) {
-            if (next.classList?.contains('flag-item')) candidates.push(next.id);
-        }
+    if (item && panel) {
+        if (!skipSelf) candidates.push(item.id);
+        const all = Array.from(panel.querySelectorAll('.flag-item')).filter(flagItemVisible);
+        const index = all.indexOf(item);
+        all.slice(index + 1).forEach((el) => candidates.push(el.id));
+        all.slice(0, Math.max(index, 0)).reverse().forEach((el) => candidates.push(el.id));
     }
     const anchor = item || panel;
     const scroller = flagScrollParent(anchor);
     const oldTop = anchor ? anchor.getBoundingClientRect().top : 0;
     if (reload) await loadFlagReview(jobId, false);
     renderFlagReview(jobId);
-    const target = candidates.map((id) => document.getElementById(id)).find(Boolean)
+    const target = candidates.map((id) => document.getElementById(id)).find(flagItemVisible)
         || document.getElementById('flag-review');
     if (target && scroller) scroller.scrollTop += target.getBoundingClientRect().top - oldTop;
-}
-
-// Regenerate passages (with any changed words). ``ask`` shows a confirmation
-// listing them; a single passage started with "Regenerate now" skips it.
-async function startFlagRedo(jobId, ids, ask) {
-    const data = flagReviewState.data;
-    if (!ids.length || !data) return;
-    if (ids.length > data.max_regenerations) {
-        alert(`Tick at most ${data.max_regenerations} passages at a time.`);
-        return;
+    if (skipSelf && target && target.classList.contains('flag-item')) {
+        target.classList.add('flag-item-focus');
+        setTimeout(() => target.classList.remove('flag-item-focus'), 1500);
+        target.querySelector('.flag-audio:not(.flag-audio-previous)')?.focus({preventScroll: true});
     }
-    if (ask) {
-        const cost = data.cloud ? `\n\nThis sends ${ids.length} request${ids.length === 1 ? '' : 's'} to the voice service.` : '';
-        const listed = ids.map((id) => {
-            const words = Object.values(flagReviewState.rewrites[id] || {})
-                .map((r) => r.scope === 'script' ? ` (script: “${r.text}”)` : ` (say “${r.text}”)`).join('');
-            return `#${id}${words}`;
-        }).join('\n');
-        if (!window.confirm(`Regenerate only these ${ids.length} passage${ids.length === 1 ? '' : 's'}?\n\n${listed}${cost}\n\nNothing else is regenerated. The new takes are checked again and the book is rebuilt.`)) return;
-    }
-    const status = document.getElementById('quality-pass-status');
-    try {
-        const response = await fetch(`/api/library/${jobId}/speech-check/redo`, {method: 'POST',
-            headers: {'Content-Type': 'application/json'}, body: JSON.stringify({chunk_ids: ids,
-                rewrites: Object.fromEntries(ids.filter((id) => flagReviewState.rewrites[id])
-                    .map((id) => [id, Object.values(flagReviewState.rewrites[id])]))})});
-        const state = await response.json();
-        if (!response.ok || !state.success) throw new Error(state.error || 'Regeneration did not start');
-        flagReviewState.returnTo = ids[0];
-        flagReviewState.notice = ask ? '' : `#${ids[0]} is being regenerated; it opens here again when the new take is ready.`;
-        if (status) { status.textContent = state.message || 'Starting…'; status.dataset.wasRunning = '1'; }
-        renderRedoProgress(jobId, state);
-        if (ask) {
-            const panel = document.getElementById('flag-review');
-            if (panel) panel.hidden = true;
-            document.getElementById('redo-progress')?.scrollIntoView({block: 'center'});
-        } else {
-            const notice = document.querySelector('#flag-review .flag-notice');
-            if (notice) notice.textContent = flagReviewState.notice;
-        }
-        runQualityPass(jobId, false);
-    } catch (error) {
-        alert(error.message);
-    }
-}
-
-function saveFlagSelection(jobId, id) {
-    const rewrites = Object.values(flagReviewState.rewrites[id] || {});
-    return postFlagReview(jobId, 'selection', {chunk_id: id, redo: flagReviewState.ticked.has(id), rewrites});
 }
 
 async function postFlagReview(jobId, action, body) {
