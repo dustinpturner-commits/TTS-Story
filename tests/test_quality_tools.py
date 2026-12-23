@@ -419,3 +419,31 @@ def test_review_shows_take_time_and_the_previous_take(app_module, monkeypatch, t
     assert item['previous_heard'] == 'Golf. Probably gold.' and item['heard'] == 'Gulf. Probably gold.'
     assert item['previous_url'].startswith('/static/audio/book1/previous_takes/chapter_01/chunks/tts_chunk_000000.wav?take=')
     assert item['file_url'].endswith(f'?take={int(path.stat().st_mtime)}') and item['take_time']
+
+
+def test_redo_can_correct_the_script_or_only_the_spoken_words(app_module, monkeypatch, tmp_path):
+    job = make_book(tmp_path)
+    FakeTranscriber.heard = {'tts_chunk_000000.wav': ['Golf. Probably gold.'],
+                             'tts_chunk_000001.wav': ['No.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    speech_check.check_job(job, FakeTranscriber())
+    calls = []
+
+    def fake_restore(job_id):
+        app_module.jobs[job_id] = {'regen_tasks': {}}
+        return app_module.jsonify({'success': True})
+
+    def fake_schedule(job_id, chunk_id, text, voice, spoken_text=None, **kwargs):
+        calls.append((text, spoken_text))
+        app_module.jobs[job_id]['regen_tasks'][chunk_id] = {'status': 'completed'}
+    monkeypatch.setattr(app_module, 'restore_library_item_to_review', fake_restore)
+    monkeypatch.setattr(app_module, '_schedule_chunk_regeneration', fake_schedule)
+    monkeypatch.setattr(app_module, '_rebuild_library_all', lambda job_id: None)
+    monkeypatch.setattr(app_module, 'jobs', {})
+    # "Gold. Probably gold." -> correct the first word in the script, respell the last one for the voice only.
+    script_fix = {'start': 0, 'end': 4, 'original': 'Gold', 'text': "Gold's", 'scope': 'script'}
+    spoken_fix = {'start': 15, 'end': 19, 'original': 'gold', 'text': 'gohld', 'scope': 'spoken'}
+    app_module._run_redo('book1', job, 'fake', ['1-0'], {'1-0': [script_fix]})
+    app_module._run_redo('book1', job, 'fake', ['1-0'], {'1-0': [script_fix, spoken_fix]})
+    assert calls == [("Gold's. Probably gold.", None), ("Gold's. Probably gold.", "Gold's. Probably gohld.")]
+    with pytest.raises(ValueError):
+        app_module.apply_rewrites('Gold.', [{**script_fix, 'scope': 'everywhere'}])

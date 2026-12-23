@@ -2842,13 +2842,16 @@ function flagItemHtml(item) {
         const rewrite = (flagReviewState.rewrites[item.chunk_id] || {})[index];
         const sayAs = d.script_start === null || d.script_start === undefined ? ''
             : rewrite
-                ? `<span class="flag-rewrite">Redo will say “${escapeHtml(rewrite.text)}”</span>
+                ? `<span class="flag-rewrite">${rewrite.scope === 'script' ? 'Script will read' : 'Redo will say'} “${escapeHtml(rewrite.text)}”</span>
                    <button type="button" class="btn btn-ghost btn-xs flag-rewrite-remove" data-diff="${index}">Remove</button>`
                 : `<button type="button" class="btn btn-ghost btn-xs flag-rewrite-open" data-diff="${index}"
-                     title="Type how the voice should say these words (for example a respelled name). Only the redo uses it; the script text stays as written.">Say it as…</button>
+                     title="Change these words, then regenerate this passage">Change words…</button>
                    <span class="flag-rewrite-editor" data-diff="${index}" hidden>
-                     <input type="text" class="flag-rewrite-input" maxlength="200" value="${libraryEscapeAttr(d.script_original || '')}" aria-label="Say “${libraryEscapeAttr(d.script_original || '')}” as">
-                     <button type="button" class="btn btn-secondary btn-xs flag-rewrite-save">Use for redo</button>
+                     <input type="text" class="flag-rewrite-input" maxlength="200" value="${libraryEscapeAttr(d.script_original || '')}" aria-label="Change “${libraryEscapeAttr(d.script_original || '')}” to">
+                     <label class="flag-rewrite-scope" title="Ticked: the book's text is corrected too (for a typo or missing apostrophe). Unticked: only the voice hears the new spelling; the text stays as written.">
+                       <input type="checkbox" class="flag-rewrite-script"> Also correct the script text</label>
+                     <button type="button" class="btn btn-primary btn-xs flag-rewrite-now" title="Regenerate this passage now with the change (one request to a cloud voice)">Regenerate now</button>
+                     <button type="button" class="btn btn-ghost btn-xs flag-rewrite-save" title="Tick this passage with the change and regenerate it later with the others">Save for later</button>
                      <button type="button" class="btn btn-ghost btn-xs flag-rewrite-cancel">Cancel</button>
                    </span>`;
         const ignore = d.expected && d.expected.split(' ').length <= 3
@@ -3020,18 +3023,32 @@ function wireFlagReview(jobId, panel) {
     const saveRewrite = (editor) => {
         const {id, item} = itemOf(editor);
         const d = item?.differences[Number(editor.dataset.diff)];
-        const text = editor.querySelector('input')?.value.trim();
-        if (!d || !text) return;
+        const text = editor.querySelector('.flag-rewrite-input')?.value.trim();
+        if (!d || !text) return null;
+        const scope = editor.querySelector('.flag-rewrite-script')?.checked ? 'script' : 'spoken';
         flagReviewState.rewrites[id] = flagReviewState.rewrites[id] || {};
-        flagReviewState.rewrites[id][editor.dataset.diff] = {start: d.script_start, end: d.script_end, original: d.script_original, text};
+        flagReviewState.rewrites[id][editor.dataset.diff] = {start: d.script_start, end: d.script_end, original: d.script_original, text, scope};
         flagReviewState.ticked.add(id);
         saveFlagSelection(jobId, id);
-        flagReviewState.notice = `#${item.chunk_id} ticked for redo; it will say “${text}”.`;
-        rerenderFlagReviewKeepingPlace(jobId, editor, false);
+        return {id, text, scope};
     };
-    panel.querySelectorAll('.flag-rewrite-save').forEach((button) => button.addEventListener('click', () => saveRewrite(button.closest('.flag-rewrite-editor'))));
+    panel.querySelectorAll('.flag-rewrite-save').forEach((button) => button.addEventListener('click', () => {
+        const editor = button.closest('.flag-rewrite-editor');
+        const saved = saveRewrite(editor);
+        if (!saved) return;
+        flagReviewState.notice = `#${saved.id} ticked for redo; ${saved.scope === 'script' ? 'the script will read' : 'it will say'} “${saved.text}”.`;
+        rerenderFlagReviewKeepingPlace(jobId, editor, false);
+    }));
+    panel.querySelectorAll('.flag-rewrite-now').forEach((button) => button.addEventListener('click', async () => {
+        const editor = button.closest('.flag-rewrite-editor');
+        const saved = saveRewrite(editor);
+        if (!saved) return;
+        button.disabled = true;
+        await startFlagRedo(jobId, [saved.id], false);
+        button.disabled = false;
+    }));
     panel.querySelectorAll('.flag-rewrite-input').forEach((input) => input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') { event.preventDefault(); saveRewrite(input.closest('.flag-rewrite-editor')); }
+        if (event.key === 'Enter') { event.preventDefault(); input.closest('.flag-rewrite-editor').querySelector('.flag-rewrite-now')?.click(); }
         if (event.key === 'Escape') input.closest('.flag-rewrite-editor').querySelector('.flag-rewrite-cancel')?.click();
     }));
     panel.querySelectorAll('.flag-rewrite-remove').forEach((button) => button.addEventListener('click', () => {
@@ -3079,35 +3096,7 @@ function wireFlagReview(jobId, panel) {
     }));
     panel.querySelector('#flag-redo-run')?.addEventListener('click', async () => {
         const ids = Array.from(flagReviewState.ticked);
-        const data = flagReviewState.data;
-        if (!ids.length) return;
-        if (ids.length > data.max_regenerations) {
-            alert(`Tick at most ${data.max_regenerations} passages at a time.`);
-            return;
-        }
-        const cost = data.cloud ? `\n\nThis sends ${ids.length} request${ids.length === 1 ? '' : 's'} to the voice service.` : '';
-        const listed = ids.map((id) => {
-            const words = Object.values(flagReviewState.rewrites[id] || {}).map((r) => ` (say “${r.text}”)`).join('');
-            return `#${id}${words}`;
-        }).join('\n');
-        if (!window.confirm(`Regenerate only these ${ids.length} passage${ids.length === 1 ? '' : 's'}?\n\n${listed}${cost}\n\nNothing else is regenerated. The new takes are checked again and the book is rebuilt. Progress shows at the top of Chunk review.`)) return;
-        const status = document.getElementById('quality-pass-status');
-        try {
-            const response = await fetch(`/api/library/${jobId}/speech-check/redo`, {method: 'POST',
-                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({chunk_ids: ids,
-                    rewrites: Object.fromEntries(ids.filter((id) => flagReviewState.rewrites[id])
-                        .map((id) => [id, Object.values(flagReviewState.rewrites[id])]))})});
-            const state = await response.json();
-            if (!response.ok || !state.success) throw new Error(state.error || 'Redo failed to start');
-            panel.hidden = true;
-            flagReviewState.notice = '';
-            if (status) { status.textContent = state.message || 'Starting…'; status.dataset.wasRunning = '1'; }
-            renderRedoProgress(jobId, state);
-            document.getElementById('redo-progress')?.scrollIntoView({block: 'center'});
-            runQualityPass(jobId, false);
-        } catch (error) {
-            alert(error.message);
-        }
+        if (ids.length) await startFlagRedo(jobId, ids, true);
     });
 }
 
@@ -3139,6 +3128,50 @@ async function rerenderFlagReviewKeepingPlace(jobId, fromEl, reload) {
     const target = candidates.map((id) => document.getElementById(id)).find(Boolean)
         || document.getElementById('flag-review');
     if (target && scroller) scroller.scrollTop += target.getBoundingClientRect().top - oldTop;
+}
+
+// Regenerate passages (with any changed words). ``ask`` shows a confirmation
+// listing them; a single passage started with "Regenerate now" skips it.
+async function startFlagRedo(jobId, ids, ask) {
+    const data = flagReviewState.data;
+    if (!ids.length || !data) return;
+    if (ids.length > data.max_regenerations) {
+        alert(`Tick at most ${data.max_regenerations} passages at a time.`);
+        return;
+    }
+    if (ask) {
+        const cost = data.cloud ? `\n\nThis sends ${ids.length} request${ids.length === 1 ? '' : 's'} to the voice service.` : '';
+        const listed = ids.map((id) => {
+            const words = Object.values(flagReviewState.rewrites[id] || {})
+                .map((r) => r.scope === 'script' ? ` (script: “${r.text}”)` : ` (say “${r.text}”)`).join('');
+            return `#${id}${words}`;
+        }).join('\n');
+        if (!window.confirm(`Regenerate only these ${ids.length} passage${ids.length === 1 ? '' : 's'}?\n\n${listed}${cost}\n\nNothing else is regenerated. The new takes are checked again and the book is rebuilt.`)) return;
+    }
+    const status = document.getElementById('quality-pass-status');
+    try {
+        const response = await fetch(`/api/library/${jobId}/speech-check/redo`, {method: 'POST',
+            headers: {'Content-Type': 'application/json'}, body: JSON.stringify({chunk_ids: ids,
+                rewrites: Object.fromEntries(ids.filter((id) => flagReviewState.rewrites[id])
+                    .map((id) => [id, Object.values(flagReviewState.rewrites[id])]))})});
+        const state = await response.json();
+        if (!response.ok || !state.success) throw new Error(state.error || 'Regeneration did not start');
+        flagReviewState.returnTo = ids[0];
+        flagReviewState.notice = ask ? '' : `#${ids[0]} is being regenerated; it opens here again when the new take is ready.`;
+        if (status) { status.textContent = state.message || 'Starting…'; status.dataset.wasRunning = '1'; }
+        renderRedoProgress(jobId, state);
+        if (ask) {
+            const panel = document.getElementById('flag-review');
+            if (panel) panel.hidden = true;
+            document.getElementById('redo-progress')?.scrollIntoView({block: 'center'});
+        } else {
+            const notice = document.querySelector('#flag-review .flag-notice');
+            if (notice) notice.textContent = flagReviewState.notice;
+        }
+        runQualityPass(jobId, false);
+    } catch (error) {
+        alert(error.message);
+    }
 }
 
 function saveFlagSelection(jobId, id) {
@@ -3243,7 +3276,16 @@ async function runQualityPass(jobId, start) {
             return;
         } else if (!start && state.stage === 'done' && status && status.dataset.wasRunning === '1') {
             status.dataset.wasRunning = '';
-            restoreToReview(jobId);
+            const returnTo = flagReviewState.jobId === jobId ? flagReviewState.returnTo : null;
+            flagReviewState.returnTo = null;
+            await restoreToReview(jobId);
+            if (returnTo) {
+                const until = Date.now() + 8000;
+                while (Date.now() < until && !document.getElementById('flag-review-open')) {
+                    await new Promise((resolve) => setTimeout(resolve, 150));
+                }
+                await openFlagReviewAt(jobId, returnTo, true);
+            }
             return;
         }
         if (status) status.dataset.wasRunning = state.running ? '1' : (status.dataset.wasRunning || '');

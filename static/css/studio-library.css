@@ -2443,3 +2443,10 @@
     gap: 10px;
     align-items: center;
 }
+#chunk-review-modal .flag-rewrite-scope {
+    display: inline-flex;
+    gap: 4px;
+    align-items: center;
+    color: var(--st-text-2, inherit);
+    font-size: 12px;
+}

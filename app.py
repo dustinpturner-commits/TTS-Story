@@ -13326,6 +13326,8 @@ def apply_rewrites(text: str, rewrites: List[Dict[str, Any]]) -> str:
     """
     cleaned = []
     for rewrite in rewrites or []:
+        if rewrite.get("scope", "spoken") not in ("spoken", "script"):
+            raise ValueError("A rewrite's scope must be spoken or script.")
         start, end = int(rewrite.get("start")), int(rewrite.get("end"))
         replacement = str(rewrite.get("text") or "").strip()
         if not (0 <= start < end <= len(text)) or not replacement or len(replacement) > 200:
@@ -13363,17 +13365,23 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
             restore_response = restore[0] if isinstance(restore, tuple) else restore
             if not (restore_response.get_json() or {}).get("success"):
                 raise RuntimeError("Could not open the book for regeneration.")
+            # A "script" rewrite corrects the passage's text (it is saved); a
+            # "spoken" rewrite only changes what the voice is asked to say.
+            script_by_id: Dict[str, str] = {}
             spoken_by_id: Dict[str, Optional[str]] = {}
             for chunk in to_fix:
                 chunk_id = str(chunk.get("id"))
-                spoken_by_id[chunk_id] = None
-                if (rewrites or {}).get(chunk_id):
-                    spoken_by_id[chunk_id] = apply_rewrites(str(chunk.get("text") or ""), rewrites[chunk_id]).strip() or None
+                original = str(chunk.get("text") or "")
+                items = (rewrites or {}).get(chunk_id) or []
+                script_items = [r for r in items if r.get("scope") == "script"]
+                script_by_id[chunk_id] = (apply_rewrites(original, script_items) if script_items else original).strip()
+                spoken_by_id[chunk_id] = (apply_rewrites(original, items).strip() or None
+                                          if any(r.get("scope", "spoken") == "spoken" for r in items) else None)
 
             def schedule(chunks: List[Dict[str, Any]]) -> None:
                 for chunk in chunks:
                     chunk_id = str(chunk.get("id"))
-                    _schedule_chunk_regeneration(job_id, chunk_id, str(chunk.get("text") or "").strip(), {},
+                    _schedule_chunk_regeneration(job_id, chunk_id, script_by_id[chunk_id], {},
                                                  spoken_text=spoken_by_id.get(chunk_id), pause_on_limits=True)
 
             schedule(to_fix)
