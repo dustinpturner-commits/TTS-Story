@@ -215,3 +215,47 @@ def test_install_endpoint(app_module, monkeypatch):
     monkeypatch.setattr(app_module, '_settings_change_allowed', lambda: False)
     app_module._speech_install_state.update(running=False)
     assert client.post('/api/speech-check/install').status_code == 403
+
+
+def test_apply_rewrites_replaces_only_the_named_words(app_module):
+    text = 'Then Cress said, “Cress!”'
+    assert app_module.apply_rewrites(text, [{'start': 5, 'end': 10, 'original': 'Cress', 'text': 'Kress'}]) == \
+        'Then Kress said, “Cress!”'
+    with pytest.raises(ValueError):  # script changed since the review was loaded
+        app_module.apply_rewrites(text, [{'start': 0, 'end': 4, 'original': 'When', 'text': 'x'}])
+    with pytest.raises(ValueError):
+        app_module.apply_rewrites(text, [{'start': 5, 'end': 10, 'original': 'Cress', 'text': 'a'},
+                                         {'start': 8, 'end': 14, 'original': 'ss sai', 'text': 'b'}])
+
+
+def test_redo_sends_rewritten_words_but_keeps_the_script(app_module, monkeypatch, tmp_path):
+    job = make_book(tmp_path)
+    FakeTranscriber.heard = {'tts_chunk_000000.wav': ['Golf. Probably gold.'],
+                             'tts_chunk_000001.wav': ['No.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    monkeypatch.setattr(speech_check, 'Transcriber', FakeTranscriber)
+    speech_check.check_job(job, FakeTranscriber())
+    calls = []
+
+    def fake_restore(job_id):
+        app_module.jobs[job_id] = {'regen_tasks': {}}
+        return app_module.jsonify({'success': True})
+
+    def fake_schedule(job_id, chunk_id, text, voice, spoken_text=None):
+        calls.append((chunk_id, text, spoken_text))
+        app_module.jobs[job_id]['regen_tasks'][chunk_id] = {'status': 'completed'}
+    monkeypatch.setattr(app_module, 'restore_library_item_to_review', fake_restore)
+    monkeypatch.setattr(app_module, '_schedule_chunk_regeneration', fake_schedule)
+    monkeypatch.setattr(app_module, '_rebuild_library_all', lambda job_id: None)
+    monkeypatch.setattr(app_module, 'jobs', {})
+    item = app_module.app.test_client().get('/api/library/book1/speech-check/review').get_json()['items'][0]
+    d = item['differences'][0]
+    rewrite = {'start': d['script_start'], 'end': d['script_end'], 'original': d['script_original'], 'text': 'Gohld'}
+    app_module._run_redo('book1', job, 'fake', ['1-0'], {'1-0': [rewrite]})
+    assert calls == [('1-0', 'Gold. Probably gold.', 'Gohld. Probably gold.')]
+
+
+def test_redo_endpoint_refuses_a_stale_rewrite(app_module, tmp_path):
+    make_book(tmp_path)
+    response = app_module.app.test_client().post('/api/library/book1/speech-check/redo', json={
+        'chunk_ids': ['1-0'], 'rewrites': {'1-0': [{'start': 0, 'end': 4, 'original': 'Lead', 'text': 'Led'}]}})
+    assert response.status_code == 400 and 'no longer there' in response.get_json()['error']

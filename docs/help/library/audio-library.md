@@ -36,7 +36,17 @@ After regeneration, rebuild the affected chapter or all outputs. A previously co
 At the top of chunk review:
 
 - **Check pronunciation** transcribes every passage on this computer and marks those whose words differ from the script with **Check words**.
-- **Start automatic quality pass** does the whole correction in one go: it checks pronunciation, regenerates each flagged passage once (up to 50; with a cloud voice each regeneration is one request), checks the new takes, and rebuilds the book. Passages still flagged afterwards are listed for you to listen to; a recognizer can mishear names, so not every flag is a real mistake.
+- **Start automatic quality pass** checks pronunciation and then opens **Review flagged**. Nothing is regenerated until you decide.
+- **Review flagged** lists each flagged passage by its ID (for example `#2-133`: chapter 2, passage 133) with the passage before and after for context. The words that differ are highlighted in the script and in what was heard. Flags are grouped:
+  - **Most likely real mistakes** are ticked for redo.
+  - **Could go either way** are not ticked.
+  - **Probably the checker, not the voice** (numbers written as digits, sound-alike words, spellings) are collapsed.
+- For each passage you can:
+  - play it, or **Play in order** to hear them all;
+  - click **Sounds right** to move it to **Marked as sounding right** (cleared again if the passage gets a new take);
+  - **Accept “kress” for “cress” in this book** when only the checker spells a name differently;
+  - **Say it as…** to type how the voice should say the highlighted words (for example a respelled name). Only the redo uses this; the script text stays as written.
+- **Redo ticked passages** asks before it starts and says how many requests a cloud voice will use (at most 50 at a time). It regenerates only the ticked passages, checks the new takes and rebuilds the book.
 - **Preview first minute** builds about a minute of the first chapter with the book's current pause, loudness and speed settings, so you can hear a change before rebuilding.
 
 Each speaker's panel has **Speed when the book is built**: speeds that speaker up or down when chapters are built, without changing pitch and without regenerating. It is saved for this book only. If the voice was generated at a speed other than 1, **Undo voice speed** sets the value that cancels it.

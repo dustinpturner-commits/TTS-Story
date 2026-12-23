@@ -2322,3 +2322,30 @@
     color: var(--st-text-3, inherit);
     font-size: 12px;
 }
+#chunk-review-modal .flag-id {
+    font-family: var(--st-mono, ui-monospace, monospace);
+    font-weight: 600;
+    color: var(--st-text-strong, inherit);
+}
+#chunk-review-modal .flag-notice {
+    flex-basis: 100%;
+    color: var(--st-accent, #e2a04f);
+}
+#chunk-review-modal .flag-notice:empty {
+    display: none;
+}
+#chunk-review-modal .flag-rewrite {
+    color: var(--st-accent, #e2a04f);
+}
+#chunk-review-modal .flag-rewrite-editor {
+    display: inline-flex;
+    gap: 6px;
+    align-items: center;
+}
+#chunk-review-modal .flag-rewrite-editor[hidden] {
+    display: none;
+}
+#chunk-review-modal .flag-rewrite-input {
+    min-width: 160px;
+    padding: 2px 6px;
+}

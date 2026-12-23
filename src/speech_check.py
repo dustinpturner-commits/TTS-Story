@@ -394,6 +394,7 @@ def review_differences(script: str, heard: str, *, before: Optional[List[str]] =
     shown (separately) when a difference sits at the start or end of a passage.
     """
     expected, actual = words(script), words(heard)
+    spans = word_spans(script)
     n = CONTEXT_WORDS
     items = []
     script_marks: List[tuple] = []
@@ -421,6 +422,10 @@ def review_differences(script: str, heard: str, *, before: Optional[List[str]] =
             "next_passage": " ".join((after or [])[:n - len(script_after)]) if len(script_after) < n and after else "",
             "heard_before": " ".join(actual[max(0, j1 - n):j1]),
             "heard_after": " ".join(actual[j2:j2 + n]),
+            # Where the script words sit in the passage text, for a rewrite.
+            "script_start": spans[i1][1] if i2 > i1 else None,
+            "script_end": spans[i2 - 1][2] if i2 > i1 else None,
+            "script_original": str(script)[spans[i1][1]:spans[i2 - 1][2]] if i2 > i1 else None,
         })
     if marked is not None:
         marked["script"] = marked_segments(str(script or ""), word_spans(script), script_marks)

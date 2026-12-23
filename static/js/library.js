@@ -2744,7 +2744,7 @@ async function runBuildPreview(jobId) {
     }
 }
 
-const flagReviewState = {jobId: null, data: null, ticked: new Set(), initialised: false};
+const flagReviewState = {jobId: null, data: null, ticked: new Set(), rewrites: {}, initialised: false, notice: ''};
 
 const FLAG_REASON_LABELS = {
     'number': 'Number written as digits',
@@ -2763,7 +2763,9 @@ async function loadFlagReview(jobId, open) {
         if (flagReviewState.jobId !== jobId) {
             flagReviewState.jobId = jobId;
             flagReviewState.ticked = new Set();
+            flagReviewState.rewrites = {};
             flagReviewState.initialised = false;
+            flagReviewState.notice = '';
         }
         flagReviewState.data = data;
         if (!flagReviewState.initialised) {
@@ -2817,13 +2819,26 @@ function flagItemHtml(item) {
                  title="Use this when the voice says the word correctly and only the checker spells it differently">Accept “${escapeHtml(d.heard)}” for “${escapeHtml(d.expected)}” in this book</button>`
             : (d.reason === 'accepted'
                 ? `<button type="button" class="btn btn-ghost btn-xs flag-unaccept" data-diff="${index}">Stop accepting “${escapeHtml(d.heard)}”</button>` : '');
-        return `<li class="flag-change"><span>${what}</span>${reason}${accept}</li>`;
+        const rewrite = (flagReviewState.rewrites[item.chunk_id] || {})[index];
+        const sayAs = d.script_start === null || d.script_start === undefined ? ''
+            : rewrite
+                ? `<span class="flag-rewrite">Redo will say “${escapeHtml(rewrite.text)}”</span>
+                   <button type="button" class="btn btn-ghost btn-xs flag-rewrite-remove" data-diff="${index}">Remove</button>`
+                : `<button type="button" class="btn btn-ghost btn-xs flag-rewrite-open" data-diff="${index}"
+                     title="Type how the voice should say these words (for example a respelled name). Only the redo uses it; the script text stays as written.">Say it as…</button>
+                   <span class="flag-rewrite-editor" data-diff="${index}" hidden>
+                     <input type="text" class="flag-rewrite-input" maxlength="200" value="${libraryEscapeAttr(d.script_original || '')}" aria-label="Say “${libraryEscapeAttr(d.script_original || '')}” as">
+                     <button type="button" class="btn btn-secondary btn-xs flag-rewrite-save">Use for redo</button>
+                     <button type="button" class="btn btn-ghost btn-xs flag-rewrite-cancel">Cancel</button>
+                   </span>`;
+        return `<li class="flag-change"><span>${what}</span>${reason}${accept}${sayAs}</li>`;
     }).join('');
     const ticked = flagReviewState.ticked.has(item.chunk_id);
     const fine = item.decision === 'fine';
-    return `<div class="flag-item${fine ? ' flag-item-fine' : ''}" data-chunk-id="${libraryEscapeAttr(item.chunk_id)}">
+    return `<div class="flag-item${fine ? ' flag-item-fine' : ''}" id="flag-item-${libraryEscapeAttr(item.chunk_id)}" data-chunk-id="${libraryEscapeAttr(item.chunk_id)}">
         <div class="flag-item-head">
             <label class="flag-tick"><input type="checkbox" class="flag-redo" ${ticked ? 'checked' : ''} ${fine ? 'disabled' : ''}> Redo</label>
+            <span class="flag-id" title="Passage ID (chapter-passage); it stays the same in every group">#${escapeHtml(item.chunk_id)}</span>
             <span class="flag-where">${escapeHtml(item.chapter || '')}</span>
             <button type="button" class="btn btn-ghost btn-xs flag-fine">${fine ? 'Undo “sounds right”' : 'Sounds right'}</button>
         </div>
@@ -2865,6 +2880,7 @@ function renderFlagReview(jobId) {
             <button type="button" class="btn btn-sm btn-ghost" id="flag-play-all">Play in order</button>
             <button type="button" class="btn btn-sm btn-primary" id="flag-redo-run"></button>
             <button type="button" class="btn btn-sm btn-ghost" id="flag-review-close">Close</button>
+            <span class="flag-notice" role="status">${escapeHtml(flagReviewState.notice || '')}</span>
         </div>
         ${open_items.length || fineItems.length ? sections + fineSection : '<p class="flag-note">Nothing flagged. Run Check pronunciation first if you have not.</p>'}`;
     panel.hidden = false;
@@ -2905,6 +2921,9 @@ function wireFlagReview(jobId, panel) {
         const id = box.closest('.flag-item')?.dataset.chunkId;
         if (!id) return;
         if (box.checked) flagReviewState.ticked.add(id); else flagReviewState.ticked.delete(id);
+        flagReviewState.notice = box.checked ? `#${id} ticked for redo.` : `#${id} unticked; it will not be redone.`;
+        const notice = panel.querySelector('.flag-notice');
+        if (notice) notice.textContent = flagReviewState.notice;
         updateFlagRedoButton();
     }));
     panel.querySelectorAll('.flag-fine').forEach((button) => button.addEventListener('click', async () => {
@@ -2915,8 +2934,17 @@ function wireFlagReview(jobId, panel) {
         button.disabled = true;
         const ok = await postFlagReview(jobId, 'decision', {chunk_id: id, decision});
         if (ok) {
-            if (decision) flagReviewState.ticked.delete(id);
+            if (decision) {
+                flagReviewState.ticked.delete(id);
+                delete flagReviewState.rewrites[id];
+            }
+            flagReviewState.notice = decision
+                ? `#${item.chunk_id} moved to “Marked as sounding right” (at the bottom).`
+                : `#${item.chunk_id} moved back to the list to review.`;
+            const scroll = panel.closest('.modal-body, #chunk-review-modal-body') || document.scrollingElement;
+            const top = scroll ? scroll.scrollTop : 0;
             await loadFlagReview(jobId, true);
+            if (scroll) scroll.scrollTop = top;
         } else {
             button.disabled = false;
         }
@@ -2935,6 +2963,46 @@ function wireFlagReview(jobId, panel) {
     };
     panel.querySelectorAll('.flag-accept').forEach((b) => b.addEventListener('click', () => spelling(b, true)));
     panel.querySelectorAll('.flag-unaccept').forEach((b) => b.addEventListener('click', () => spelling(b, false)));
+    const itemOf = (el) => {
+        const id = el.closest('.flag-item')?.dataset.chunkId;
+        return {id, item: flagReviewState.data.items.find((i) => i.chunk_id === id)};
+    };
+    panel.querySelectorAll('.flag-rewrite-open').forEach((button) => button.addEventListener('click', () => {
+        const editor = button.parentElement.querySelector(`.flag-rewrite-editor[data-diff="${button.dataset.diff}"]`);
+        if (!editor) return;
+        editor.hidden = false;
+        button.hidden = true;
+        editor.querySelector('input')?.focus();
+    }));
+    panel.querySelectorAll('.flag-rewrite-cancel').forEach((button) => button.addEventListener('click', () => {
+        const editor = button.closest('.flag-rewrite-editor');
+        editor.hidden = true;
+        const open = editor.parentElement.querySelector('.flag-rewrite-open');
+        if (open) open.hidden = false;
+    }));
+    const saveRewrite = (editor) => {
+        const {id, item} = itemOf(editor);
+        const d = item?.differences[Number(editor.dataset.diff)];
+        const text = editor.querySelector('input')?.value.trim();
+        if (!d || !text) return;
+        flagReviewState.rewrites[id] = flagReviewState.rewrites[id] || {};
+        flagReviewState.rewrites[id][editor.dataset.diff] = {start: d.script_start, end: d.script_end, original: d.script_original, text};
+        flagReviewState.ticked.add(id);
+        flagReviewState.notice = `#${item.chunk_id} ticked for redo; it will say “${text}”.`;
+        renderFlagReview(jobId);
+        document.getElementById(`flag-item-${id}`)?.scrollIntoView({block: 'nearest'});
+    };
+    panel.querySelectorAll('.flag-rewrite-save').forEach((button) => button.addEventListener('click', () => saveRewrite(button.closest('.flag-rewrite-editor'))));
+    panel.querySelectorAll('.flag-rewrite-input').forEach((input) => input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') { event.preventDefault(); saveRewrite(input.closest('.flag-rewrite-editor')); }
+        if (event.key === 'Escape') input.closest('.flag-rewrite-editor').querySelector('.flag-rewrite-cancel')?.click();
+    }));
+    panel.querySelectorAll('.flag-rewrite-remove').forEach((button) => button.addEventListener('click', () => {
+        const {id} = itemOf(button);
+        delete (flagReviewState.rewrites[id] || {})[button.dataset.diff];
+        if (!Object.keys(flagReviewState.rewrites[id] || {}).length) delete flagReviewState.rewrites[id];
+        renderFlagReview(jobId);
+    }));
     panel.querySelector('#flag-redo-run')?.addEventListener('click', async () => {
         const ids = Array.from(flagReviewState.ticked);
         const data = flagReviewState.data;
@@ -2948,10 +3016,13 @@ function wireFlagReview(jobId, panel) {
         const status = document.getElementById('quality-pass-status');
         try {
             const response = await fetch(`/api/library/${jobId}/speech-check/redo`, {method: 'POST',
-                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({chunk_ids: ids})});
+                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({chunk_ids: ids,
+                    rewrites: Object.fromEntries(ids.filter((id) => flagReviewState.rewrites[id])
+                        .map((id) => [id, Object.values(flagReviewState.rewrites[id])]))})});
             const state = await response.json();
             if (!response.ok || !state.success) throw new Error(state.error || 'Redo failed to start');
             flagReviewState.ticked.clear();
+            flagReviewState.rewrites = {};
             panel.hidden = true;
             if (status) { status.textContent = state.message || 'Starting…'; status.dataset.wasRunning = '1'; }
             runQualityPass(jobId, false);

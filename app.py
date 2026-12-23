@@ -1973,7 +1973,14 @@ def _perform_chunk_regeneration(
     engine_override: Optional[str] = None,
     delivery_instruction: Optional[str] = None,
     emotion_strength: Optional[float] = None,
+    spoken_text: Optional[str] = None,
 ):
+    """Render one chunk again.
+
+    ``spoken_text``, when given, is what the voice is asked to say (for example
+    a name respelled so it is pronounced right) while ``text_to_render`` stays
+    the passage's script text.
+    """
     with queue_lock:
         job_entry = jobs.get(job_id)
         if not job_entry:
@@ -2035,7 +2042,8 @@ def _perform_chunk_regeneration(
     tmp_dir = Path(tempfile.mkdtemp(prefix="tts_chunk_regen_"))
     generated_files: List[str] = []
     try:
-        regen_text = _apply_word_replacements(chunk_text, word_replacements) if word_replacements else chunk_text
+        source_text = (spoken_text or "").strip() or chunk_text
+        regen_text = _apply_word_replacements(source_text, word_replacements) if word_replacements else source_text
         render_parts = split_text_and_pause_markers(regen_text, allow_attached=True)
         has_pause_controls = any(kind == "pause" for kind, _value in render_parts)
         spoken_parts = [value.strip() for kind, value in render_parts if kind == "text" and value.strip()]
@@ -2231,6 +2239,7 @@ def _schedule_chunk_regeneration(
     engine_override: Optional[str] = None,
     delivery_instruction: Optional[str] = None,
     emotion_strength: Optional[float] = None,
+    spoken_text: Optional[str] = None,
 ):
     requested_at = datetime.now().isoformat()
     normalized_voice = _normalize_voice_payload(voice_payload)
@@ -2269,7 +2278,7 @@ def _schedule_chunk_regeneration(
             _update_regen_status(job_id, chunk_id, status="running", started_at=datetime.now().isoformat(), error=None)
             _perform_chunk_regeneration(job_id, chunk_id, text_to_render, voice_override=normalized_voice,
                                        engine_override=normalized_engine, delivery_instruction=delivery_instruction,
-                                       emotion_strength=emotion_strength)
+                                       emotion_strength=emotion_strength, spoken_text=spoken_text)
             _update_regen_status(job_id, chunk_id, status="completed", completed_at=datetime.now().isoformat())
         except Exception as exc:  # noqa: BLE001
             logger.error("Chunk regeneration failed for job %s chunk %s: %s", job_id, chunk_id, exc, exc_info=True)
@@ -13190,8 +13199,38 @@ def _run_quality_pass(job_id: str, job_dir: Path, model: str) -> None:
         _set_quality_pass(job_id, running=False, finished_at=datetime.now().isoformat())
 
 
-def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str]) -> None:
-    """Regenerate the passages a person ticked, check the new takes, rebuild the book."""
+def apply_rewrites(text: str, rewrites: List[Dict[str, Any]]) -> str:
+    """Replace script ranges with what the voice should say instead.
+
+    Each rewrite gives ``start``/``end`` (character offsets into ``text``), the
+    ``original`` words found there and the replacement ``text``. A rewrite whose
+    original words no longer match (the script changed) is refused.
+    """
+    cleaned = []
+    for rewrite in rewrites or []:
+        start, end = int(rewrite.get("start")), int(rewrite.get("end"))
+        replacement = str(rewrite.get("text") or "").strip()
+        if not (0 <= start < end <= len(text)) or not replacement or len(replacement) > 200:
+            raise ValueError("A rewrite is empty, too long or outside the passage.")
+        if text[start:end] != str(rewrite.get("original") or ""):
+            raise ValueError(f"The passage changed; “{rewrite.get('original')}” is no longer there.")
+        cleaned.append((start, end, replacement))
+    cleaned.sort()
+    for (_, end_a, _), (start_b, _, _) in zip(cleaned, cleaned[1:]):
+        if start_b < end_a:
+            raise ValueError("Two rewrites overlap.")
+    for start, end, replacement in reversed(cleaned):
+        text = text[:start] + replacement + text[end:]
+    return text
+
+
+def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
+              rewrites: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> None:
+    """Regenerate the passages a person ticked, check the new takes, rebuild the book.
+
+    ``rewrites`` maps a chunk id to words the voice should say differently;
+    the passage's script text is not changed.
+    """
     try:
         meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
         by_id = {str(c.get("id")): c for c in meta.get("chunks") or []}
@@ -13204,7 +13243,15 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str]) -> N
             if not (restore_response.get_json() or {}).get("success"):
                 raise RuntimeError("Could not open the book for regeneration.")
             for chunk in to_fix:
-                _schedule_chunk_regeneration(job_id, str(chunk.get("id")), str(chunk.get("text") or "").strip(), {})
+                chunk_id = str(chunk.get("id"))
+                script = str(chunk.get("text") or "").strip()
+                spoken = None
+                if (rewrites or {}).get(chunk_id):
+                    spoken = apply_rewrites(str(chunk.get("text") or ""), rewrites[chunk_id]).strip()
+                if spoken:
+                    _schedule_chunk_regeneration(job_id, chunk_id, script, {}, spoken_text=spoken)
+                else:
+                    _schedule_chunk_regeneration(job_id, chunk_id, script, {})
             while True:
                 with queue_lock:
                     tasks = (jobs.get(job_id) or {}).get("regen_tasks") or {}
@@ -13304,13 +13351,24 @@ def library_speech_check_redo(job_id):
     if len(chunk_ids) > QUALITY_PASS_MAX_REGENERATIONS:
         return jsonify({"success": False, "error": (
             f"Tick at most {QUALITY_PASS_MAX_REGENERATIONS} passages at a time.")}), 400
+    rewrites = {str(k): v for k, v in (data.get("rewrites") or {}).items() if str(k) in chunk_ids and v}
+    if rewrites:
+        meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
+        texts = {str(c.get("id")): str(c.get("text") or "") for c in meta.get("chunks") or []}
+        try:
+            for chunk_id, items in rewrites.items():
+                if not isinstance(items, list) or chunk_id not in texts:
+                    raise ValueError("Unknown passage in rewrites.")
+                apply_rewrites(texts[chunk_id], items)
+        except (TypeError, ValueError) as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
     with _quality_pass_lock:
         if (_quality_pass_state.get(job_id) or {}).get("running"):
             return jsonify({"success": False, "error": "A check or redo is already running for this book."}), 409
         _quality_pass_state[job_id] = {"running": True, "stage": "start", "message": "Starting…",
                                        "started_at": datetime.now().isoformat()}
     model = str(load_config().get("speech_check_model") or speech_check.DEFAULT_MODEL)
-    threading.Thread(target=_run_redo, args=(job_id, job_dir, model, chunk_ids),
+    threading.Thread(target=_run_redo, args=(job_id, job_dir, model, chunk_ids, rewrites),
                      name=f"redo-{job_id[:8]}", daemon=True).start()
     with _quality_pass_lock:
         state = dict(_quality_pass_state[job_id])
