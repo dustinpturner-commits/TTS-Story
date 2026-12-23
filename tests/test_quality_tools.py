@@ -402,3 +402,20 @@ def test_finished_redos_stay_in_the_queue_after_the_book_is_reopened(app_module,
     assert passage['text'] == 'Corvanes.'
     client.post('/api/queue/redos/clear', json={'job_id': 'book1'})
     assert client.get('/api/queue/redos').get_json()['books'] == []
+
+
+def test_review_shows_take_time_and_the_previous_take(app_module, monkeypatch, tmp_path):
+    job = make_book(tmp_path)
+    FakeTranscriber.heard = {'tts_chunk_000000.wav': ['Golf. Probably gold.', 'Gulf. Probably gold.'],
+                             'tts_chunk_000001.wav': ['No.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    speech_check.check_job(job, FakeTranscriber())
+    path = job / 'chapter_01' / 'chunks' / 'tts_chunk_000000.wav'
+    previous = job / app_module.PREVIOUS_TAKES_DIR / 'chapter_01' / 'chunks' / 'tts_chunk_000000.wav'
+    previous.parent.mkdir(parents=True)
+    shutil.copy2(path, previous)
+    os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 60))  # the new take
+    speech_check.check_job(job, FakeTranscriber())
+    item = app_module.app.test_client().get('/api/library/book1/speech-check/review').get_json()['items'][0]
+    assert item['previous_heard'] == 'Golf. Probably gold.' and item['heard'] == 'Gulf. Probably gold.'
+    assert item['previous_url'].startswith('/static/audio/book1/previous_takes/chapter_01/chunks/tts_chunk_000000.wav?take=')
+    assert item['file_url'].endswith(f'?take={int(path.stat().st_mtime)}') and item['take_time']

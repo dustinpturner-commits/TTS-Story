@@ -234,6 +234,7 @@ OUTPUT_DIR = Path(app.static_folder) / "audio"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_DATA_DIR = Path("data/jobs")
 REDO_HISTORY_PATH = Path("data/passage_redo_history.json")
+PREVIOUS_TAKES_DIR = "previous_takes"  # inside a job's folder: the take each regeneration replaced
 JOBS_ARCHIVE_DIR = JOBS_DATA_DIR / "archive"
 JOBS_DB_PATH = JOBS_DATA_DIR / "jobs.db"
 JOBS_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -2168,6 +2169,14 @@ def _perform_chunk_regeneration(
             leading_ms=leading_silence_ms,
             trailing_ms=trailing_silence_ms,
         )
+        if target_path.exists():
+            # Keep the take being replaced so a person can compare old and new.
+            previous = job_dir / PREVIOUS_TAKES_DIR / str(relative_file).replace("\\", "/")
+            try:
+                previous.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(target_path), str(previous))
+            except OSError as exc:
+                logger.warning("Could not keep the previous take of %s: %s", relative_file, exc)
         shutil.move(str(temp_with_silence), str(target_path))
     finally:
         # Clean up temp directory - retry with longer delays on Windows
@@ -13270,7 +13279,19 @@ def _speech_check_review_items(job_id: str, job_dir: Path) -> List[Dict[str, Any
         pass
     items = speech_check.review_items(job_dir, chunks, titles, _speech_check_ignored())
     for item in items:
-        item["file_url"] = f"/static/audio/{job_id}/{item['relative_file'].replace(chr(92), '/')}"
+        rel = item['relative_file'].replace(chr(92), '/')
+        current = job_dir / rel
+        previous = job_dir / PREVIOUS_TAKES_DIR / rel
+        try:
+            stamp = int(current.stat().st_mtime)
+            item["take_time"] = datetime.fromtimestamp(current.stat().st_mtime).isoformat(timespec="seconds")
+        except OSError:
+            stamp = 0
+        # The version in the address makes the browser fetch a new take instead of a remembered one.
+        item["file_url"] = f"/static/audio/{job_id}/{rel}?take={stamp}"
+        if previous.exists():
+            item["previous_url"] = f"/static/audio/{job_id}/{PREVIOUS_TAKES_DIR}/{rel}?take={int(previous.stat().st_mtime)}"
+            item["previous_time"] = datetime.fromtimestamp(previous.stat().st_mtime).isoformat(timespec="seconds")
     return items
 
 

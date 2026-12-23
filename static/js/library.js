@@ -2811,6 +2811,14 @@ function flagSegmentsHtml(segments, side) {
     }).join('');
 }
 
+function flagTakeTime(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value || '';
+    const time = date.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+    return date.toDateString() === new Date().toDateString()
+        ? time : `${date.toLocaleDateString([], {month: 'short', day: 'numeric'})} ${time}`;
+}
+
 function flagNeighbourHtml(label, passage, item) {
     if (!passage) return '';
     const chapter = passage.chapter && passage.chapter !== item.chapter ? ` (${escapeHtml(passage.chapter)})` : '';
@@ -2858,12 +2866,16 @@ function flagItemHtml(item) {
             <audio class="flag-audio" controls preload="none" src="${libraryEscapeAttr(item.file_url)}"></audio>
             <span class="flag-id" title="Passage ID (chapter-passage); it stays the same in every group">#${escapeHtml(item.chunk_id)}</span>
             <span class="flag-where">${escapeHtml(item.chapter || '')}</span>
+            ${item.take_time ? `<span class="flag-take" title="When the recording you hear was made">${item.previous_url ? 'New take' : 'Take'} from ${escapeHtml(flagTakeTime(item.take_time))}</span>` : ''}
         </div>
         ${flagNeighbourHtml('Before', item.previous, item)}
         <div class="flag-passage flag-passage-this"><span class="flag-label">Script</span>
             <span><span class="flag-speaker">${escapeHtml(item.speaker)}:</span> ${flagSegmentsHtml(item.script_marked, 'script')}</span></div>
         <div class="flag-passage flag-passage-heard"><span class="flag-label">Heard</span>
             <span>${item.status === 'error' ? `Could not check this passage: ${escapeHtml(item.error || '')}` : flagSegmentsHtml(item.heard_marked, 'heard')}</span></div>
+        ${item.previous_url ? `<div class="flag-passage flag-passage-previous"><span class="flag-label">Before redo</span>
+            <span class="flag-previous-row"><audio class="flag-audio flag-audio-previous" controls preload="none" src="${libraryEscapeAttr(item.previous_url)}"></audio>
+            <span>Previous take from ${escapeHtml(flagTakeTime(item.previous_time))}${item.previous_heard ? `, heard as: ${escapeHtml(item.previous_heard)}` : ''}</span></span></div>` : ''}
         ${flagNeighbourHtml('After', item.next, item)}
         <ul class="flag-changes">${changes}</ul>
     </div>`;
@@ -2923,7 +2935,10 @@ function updateFlagRedoButton() {
 }
 
 function wireFlagReview(jobId, panel) {
-    const audios = Array.from(panel.querySelectorAll('.flag-item:not(.flag-item-fine) .flag-audio'));
+    const audios = Array.from(panel.querySelectorAll('.flag-item:not(.flag-item-fine) .flag-audio:not(.flag-audio-previous)'));
+    panel.querySelectorAll('.flag-audio-previous').forEach((audio) => audio.addEventListener('play', () => {
+        panel.querySelectorAll('.flag-audio').forEach((other) => { if (other !== audio) other.pause(); });
+    }));
     let playAll = false;
     audios.forEach((audio, index) => {
         audio.addEventListener('play', () => audios.forEach((other) => { if (other !== audio) other.pause(); }));
@@ -3085,6 +3100,7 @@ function wireFlagReview(jobId, panel) {
             const state = await response.json();
             if (!response.ok || !state.success) throw new Error(state.error || 'Redo failed to start');
             panel.hidden = true;
+            flagReviewState.notice = '';
             if (status) { status.textContent = state.message || 'Starting…'; status.dataset.wasRunning = '1'; }
             renderRedoProgress(jobId, state);
             document.getElementById('redo-progress')?.scrollIntoView({block: 'center'});

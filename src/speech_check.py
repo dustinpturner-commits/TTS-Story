@@ -230,6 +230,10 @@ def check_job(job_dir: Path, transcriber: Transcriber, *,
             logger.warning("Speech check failed for chunk %s: %s", chunk.get("id"), exc)
             entry = {"status": "error", "error": str(exc)[:200]}
         entry["fingerprint"] = _fingerprint(path)
+        old = results["chunks"].get(str(chunk.get("id")))
+        if old and old.get("fingerprint") != entry["fingerprint"]:
+            # A new take: remember what the one before it said, for comparison.
+            entry["previous"] = {key: old.get(key) for key in ("status", "heard", "fingerprint")}
         results["chunks"][str(chunk.get("id"))] = entry
         if index % 10 == 0 or index == len(todo):
             _save(job_dir, results)
@@ -525,6 +529,7 @@ def review_items(job_dir: Path, chunks: List[Dict[str, Any]],
             "decision": decision.get("decision") if decision.get("fingerprint") == entry.get("fingerprint") else None,
             "relative_file": rel,
             "redo_choice": choice.get("redo"),
+            "previous_heard": (entry.get("previous") or {}).get("heard"),
             "rewrites": choice.get("rewrites") or [],
             "script_marked": marked.get("script") or [{"text": chunk.get("text") or ""}],
             "heard_marked": marked.get("heard") or [{"text": entry.get("heard") or ""}],

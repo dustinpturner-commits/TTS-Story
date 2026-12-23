@@ -42,7 +42,7 @@ At the top of chunk review:
   - **Could go either way** are not ticked.
   - **Probably the checker, not the voice** (numbers written as digits, sound-alike words, spellings) are collapsed.
 - For each passage you can:
-  - play it, or **Play in order** to hear them all;
+  - play it, or **Play in order** to hear them all. The label next to the chapter says when the take you hear was made ("New take from 8:57 PM" after a redo). After a redo, **Before redo** plays the take it replaced, with what the checker heard in it, so you can compare (the replaced take is kept in the book's `previous_takes` folder, one per passage);
   - click **Sounds right** to move it to **Marked as sounding right** (cleared again if the passage gets a new take);
   - **Accept “kress” for “cress” in this book** when only the checker spells a name differently;
   - **Say it as…** to type how the voice should say the highlighted words (for example a respelled name). Only the redo uses this; the script text stays as written.

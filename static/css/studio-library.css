@@ -2431,3 +2431,15 @@
     outline: 2px solid var(--st-accent, #e2a04f);
     outline-offset: 2px;
 }
+#chunk-review-modal .flag-take {
+    color: var(--st-accent, #e2a04f);
+}
+#chunk-review-modal .flag-passage-previous {
+    color: var(--st-text-3, inherit);
+}
+#chunk-review-modal .flag-previous-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+}
