@@ -2293,7 +2293,9 @@ function libraryTempoNote(voiceSpeed, buildFactor) {
 function speechCheckStatusText(state) {
     const summary = state.summary || {};
     if (state.running) {
-        return state.total ? `Checking ${state.done || 0} of ${state.total}…` : 'Loading the speech model (the first run downloads it)…';
+        if (state.total && state.done) return `Checking ${state.done} of ${state.total}…`;
+        const what = state.total ? `, then checking ${state.total} passages` : '';
+        return `Loading the speech model${what} (about a minute; the first run also downloads it)…`;
     }
     if (state.error) return `Check failed: ${state.error}`;
     if (!summary.checked) return '';

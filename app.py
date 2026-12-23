@@ -13168,7 +13168,8 @@ def _run_quality_pass(job_id: str, job_dir: Path, model: str) -> None:
         transcriber = speech_check.Transcriber(model)
         _set_quality_pass(job_id, stage="check", message="Checking pronunciation…")
         speech_check.check_job(job_dir, transcriber, progress=lambda done, total: _set_quality_pass(
-            job_id, message=f"Checking pronunciation: {done} of {total}"))
+            job_id, message=(f"Checking pronunciation: {done} of {total}" if done else
+                         f"Loading the speech model, then checking {total} passages (about a minute)…")))
         flagged = _flagged_chunks(job_dir)
         _set_quality_pass(job_id, flagged=len(flagged))
         to_fix = flagged[:QUALITY_PASS_MAX_REGENERATIONS]

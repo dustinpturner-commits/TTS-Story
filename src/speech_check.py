@@ -173,6 +173,8 @@ def check_job(job_dir: Path, transcriber: Transcriber, *,
         if current_result(results, chunk, job_dir) is None:
             todo.append(chunk)
     started = time.monotonic()
+    if progress:
+        progress(0, len(todo))  # total is known before the (slow) model load
     for index, chunk in enumerate(todo, start=1):
         if should_stop and should_stop():
             break
