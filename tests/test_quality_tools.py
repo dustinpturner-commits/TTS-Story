@@ -44,22 +44,48 @@ def app_module(monkeypatch, tmp_path):
     return module
 
 
-@pytest.mark.skipif(not shutil.which('ffmpeg'), reason='ffmpeg required')
-def test_quality_pass_regenerates_flagged_once_rechecks_and_rebuilds(app_module, monkeypatch, tmp_path):
+class FakeTranscriber:
+    """Returns queued transcripts per file name; the last one repeats."""
+    model_name = 'fake'
+    heard = {}
+
+    def __init__(self, *a):
+        pass
+
+    @staticmethod
+    def available():
+        return True
+
+    def transcribe(self, path):
+        options = FakeTranscriber.heard[os.path.basename(path)]
+        return options.pop(0) if len(options) > 1 else options[0]
+
+
+def test_quality_pass_checks_then_stops_for_review(app_module, monkeypatch, tmp_path):
     job = make_book(tmp_path)
-    heard = {'tts_chunk_000000.wav': ['Golf. Probably gold.', 'Gold. Probably gold.'],
-             'tts_chunk_000001.wav': ['No.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    FakeTranscriber.heard = {'tts_chunk_000000.wav': ['Golf. Probably gold.'],
+                             'tts_chunk_000001.wav': ['No.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    monkeypatch.setattr(speech_check, 'Transcriber', FakeTranscriber)
+    scheduled = []
+    monkeypatch.setattr(app_module, '_schedule_chunk_regeneration', lambda *a: scheduled.append(a))
+    app_module._run_quality_pass('book1', job, 'fake')
+    state = app_module._quality_pass_state['book1']
+    assert state['stage'] == 'review' and state['flagged'] == 1, state
+    assert scheduled == []  # nothing is sent to a voice service before a person decides
+    items = app_module.app.test_client().get('/api/library/book1/speech-check/review').get_json()['items']
+    assert [i['chunk_id'] for i in items] == ['1-0']
+    diff = items[0]['differences'][0]
+    assert (diff['expected'], diff['heard'], diff['reason']) == ('gold', 'golf', None)
+    assert diff['script_after'] == 'probably gold' and diff['next_passage'] == 'no'
 
-    class Fake:
-        model_name = 'fake'
 
-        def __init__(self, *a):
-            pass
-
-        def transcribe(self, path):
-            options = heard[os.path.basename(path)]
-            return options.pop(0) if len(options) > 1 else options[0]
-    monkeypatch.setattr(speech_check, 'Transcriber', Fake)
+@pytest.mark.skipif(not shutil.which('ffmpeg'), reason='ffmpeg required')
+def test_redo_regenerates_only_ticked_passages_rechecks_and_rebuilds(app_module, monkeypatch, tmp_path):
+    job = make_book(tmp_path)
+    FakeTranscriber.heard = {'tts_chunk_000000.wav': ['Golf. Probably gold.', 'Gold. Probably gold.'],
+                             'tts_chunk_000001.wav': ['Know.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    monkeypatch.setattr(speech_check, 'Transcriber', FakeTranscriber)
+    speech_check.check_job(job, FakeTranscriber())
     scheduled = []
 
     def fake_restore(job_id):
@@ -67,7 +93,7 @@ def test_quality_pass_regenerates_flagged_once_rechecks_and_rebuilds(app_module,
         return app_module.jsonify({'success': True})
 
     def fake_schedule(job_id, chunk_id, text, voice):
-        scheduled.append((chunk_id, text, voice))
+        scheduled.append(chunk_id)
         path = job / 'chapter_01' / 'chunks' / 'tts_chunk_000000.wav'
         data, sr = sf.read(path)
         sf.write(path, data * 0.9, sr)  # new take
@@ -76,12 +102,39 @@ def test_quality_pass_regenerates_flagged_once_rechecks_and_rebuilds(app_module,
     monkeypatch.setattr(app_module, 'restore_library_item_to_review', fake_restore)
     monkeypatch.setattr(app_module, '_schedule_chunk_regeneration', fake_schedule)
     monkeypatch.setattr(app_module, 'jobs', {})
-    app_module._run_quality_pass('book1', job, 'fake')
+    app_module._run_redo('book1', job, 'fake', ['1-0'])  # '1-1' ("Know." for "No.") left unticked
     state = app_module._quality_pass_state['book1']
     assert state['stage'] == 'done', state
-    assert scheduled == [('1-0', 'Gold. Probably gold.', {})]
-    assert state['flagged'] == 1 and state['regenerated'] == 1 and state['still_flagged'] == 0
-    assert (job / 'chapter_01').glob('*.mp3') and (job / 'full_story.mp3').exists()
+    assert scheduled == ['1-0'] and state['regenerated'] == 1 and state['still_flagged'] == 0
+    assert (job / 'full_story.mp3').exists()
+
+
+def test_redo_requires_ticked_passages_within_limit(app_module, tmp_path):
+    make_book(tmp_path)
+    client = app_module.app.test_client()
+    assert client.post('/api/library/book1/speech-check/redo', json={'chunk_ids': []}).status_code == 400
+    too_many = [f'x{i}' for i in range(app_module.QUALITY_PASS_MAX_REGENERATIONS + 1)]
+    assert client.post('/api/library/book1/speech-check/redo', json={'chunk_ids': too_many}).status_code == 400
+
+
+def test_marking_fine_and_accepting_a_spelling_are_remembered(app_module, monkeypatch, tmp_path):
+    job = make_book(tmp_path)
+    FakeTranscriber.heard = {'tts_chunk_000000.wav': ['Golf. Probably gold.'],
+                             'tts_chunk_000001.wav': ['No.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    speech_check.check_job(job, FakeTranscriber())
+    client = app_module.app.test_client()
+    assert client.post('/api/library/book1/speech-check/decision',
+                       json={'chunk_id': '1-0', 'decision': 'fine'}).get_json()['success']
+    item = client.get('/api/library/book1/speech-check/review').get_json()['items'][0]
+    assert item['decision'] == 'fine'
+    client.post('/api/library/book1/speech-check/accept-spelling', json={'expected': 'Gold', 'heard': 'Golf'})
+    item = client.get('/api/library/book1/speech-check/review').get_json()['items'][0]
+    assert item['verdict'] == 'fine' and item['differences'][0]['reason'] == 'accepted'
+    # A new take of the passage clears the old "fine" decision.
+    path = job / 'chapter_01' / 'chunks' / 'tts_chunk_000000.wav'
+    os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 5))
+    speech_check.check_job(job, FakeTranscriber())
+    assert client.get('/api/library/book1/speech-check/review').get_json()['items'][0]['decision'] is None
 
 
 def test_quality_pass_requires_speech_package(app_module, monkeypatch, tmp_path):

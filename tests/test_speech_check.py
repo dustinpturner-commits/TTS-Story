@@ -91,3 +91,59 @@ def test_api_reports_results_and_missing_package(monkeypatch, tmp_path):
     status = client.get('/api/library/job1/speech-check').get_json()
     assert status['summary'] == {'checked': 2, 'mismatch': 1, 'error': 0}
     assert client.get('/api/library/..%2Fetc/speech-check').status_code == 404
+
+
+def test_numbers_are_compared_as_spoken_words():
+    assert speech_check.words('LAMP 13, the 11th of 300') == ['lamp', 'thirteen', 'the', 'eleventh', 'of', 'three', 'hundred']
+    assert speech_check.compare('Lamp thirteen', 'Lamp 13')['status'] == 'ok'
+
+
+def test_flag_reasons_separate_recognizer_spelling_from_real_changes():
+    reason = lambda e, h: speech_check.difference_reason(speech_check.words(e), speech_check.words(h), 10)
+    assert reason('Cress', 'Kress') == 'sound-alike'
+    assert reason('hole', 'whole') == 'sound-alike'
+    assert reason('as sleep', 'asleep') == 'joined'
+    assert reason('in', 'and') == 'small word'
+    for real in [('Cress', 'Chris'), ('goats', 'coats'), ('Tad', 'Dad'), ('Er', 'Her'), ('pistons', 'pissing')]:
+        assert reason(*real) is None, real
+    assert speech_check.difference_reason(['in'], ['and'], 3) is None  # short line: every word matters
+
+
+def test_review_differences_show_context_and_neighbouring_passages():
+    diffs = speech_check.review_differences('Then, very softly out of the dark', 'Then very softly out of the dark I think',
+                                            before=['silence'], after=['he', 'crouched', 'down'])
+    assert len(diffs) == 1
+    d = diffs[0]
+    assert (d['kind'], d['heard'], d['reason']) == ('insert', 'i think', None)
+    assert d['script_before'] == 'very softly out of the dark' and d['next_passage'] == 'he crouched down'
+    assert speech_check.verdict(diffs, 7) == 'likely'  # two added words
+
+
+def test_review_items_use_book_order_and_show_whole_neighbouring_passages(tmp_path):
+    import numpy as np
+    import soundfile as sf
+    chunks = []
+    # order_index restarts in each chapter: sorting by it alone would mix the chapters.
+    layout = [(1, 0, 'narrator', 'Chapter one ends here.'), (2, 0, 'narrator', 'Then, very softly, out of the dark:'),
+              (2, 1, 'violet', '“A sad walrus.”'), (1, 1, 'narrator', 'He crouched down.')]
+    for n, (chapter, order, speaker, text) in enumerate(layout):
+        rel = f'c{chapter}/{order}.wav'
+        (tmp_path / f'c{chapter}').mkdir(exist_ok=True)
+        sf.write(tmp_path / rel, np.zeros(2400, dtype=np.float32), 24000)
+        chunks.append({'id': f'{chapter}-{order}', 'chapter_index': chapter, 'order_index': order,
+                       'speaker': speaker, 'text': text, 'relative_file': rel})
+    heard = {'2-0': 'Then very softly out of the dark, I think...'}
+    results = {'chunks': {}}
+    for c in chunks:
+        entry = speech_check.compare(c['text'], heard.get(c['id'], c['text']))
+        entry['fingerprint'] = speech_check._fingerprint(tmp_path / c['relative_file'])
+        results['chunks'][c['id']] = entry
+    (tmp_path / 'speech_check.json').write_text(__import__('json').dumps(results), encoding='utf-8')
+    items = speech_check.review_items(tmp_path, chunks)
+    assert len(items) == 1
+    item = items[0]
+    assert item['previous']['text'] == 'He crouched down.'
+    assert item['next'] == {'speaker': 'violet', 'text': '“A sad walrus.”', 'chapter': ''}
+    assert {'missing': 'i think'} in item['script_marked']
+    assert {'text': 'I think', 'mark': True} in item['heard_marked']
+    assert ''.join(s.get('text', '') for s in item['script_marked']) == 'Then, very softly, out of the dark:'

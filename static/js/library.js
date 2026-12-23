@@ -2636,11 +2636,13 @@ function renderChunkReviewModal(data) {
             <span class="speech-check-hint">Transcribe every passage on this computer and flag any whose words differ from the script (e.g. "Golf" for "Gold").</span>
             <span id="speech-check-status" class="speech-check-status" role="status"></span>
             <button class="btn btn-sm btn-secondary" id="speech-check-run" type="button">Check pronunciation</button>
-            <button class="btn btn-sm btn-primary" id="quality-pass-run" type="button" title="Check pronunciation, regenerate flagged passages once (one Google request each for cloud voices), check again, then rebuild the book">Start automatic quality pass</button>
+            <button class="btn btn-sm btn-primary" id="quality-pass-run" type="button" title="Check every passage on this computer, then list the flagged ones for you to listen to. Nothing is regenerated until you tick passages and click Redo.">Start automatic quality pass</button>
             <button class="btn btn-sm btn-ghost" id="build-preview-run" type="button" title="Build about the first minute of the book with its current pause, loudness and speed settings">Preview first minute</button>
+            <button class="btn btn-sm btn-secondary" id="flag-review-open" type="button" hidden>Review flagged</button>
             <span id="quality-pass-status" class="speech-check-status" role="status"></span>
             <audio id="build-preview-audio" controls hidden></audio>
         </div>
+        <section id="flag-review" class="flag-review" hidden aria-label="Review flagged passages"></section>
         <div class="bulk-speaker-section">
             <div class="bulk-speaker-header">
                 <span class="bulk-speaker-hint">Regenerate every chunk of a speaker with a new voice</span>
@@ -2684,10 +2686,16 @@ function renderChunkReviewModal(data) {
     document.getElementById('speech-check-run')?.addEventListener('click', () => runSpeechCheck(jobId, true));
     runSpeechCheck(jobId, false);
     document.getElementById('quality-pass-run')?.addEventListener('click', () => {
-        if (!window.confirm('Start the automatic quality pass?\n\nIt checks every passage on this computer, regenerates the flagged ones once (up to 50; for cloud voices each uses one request), checks them again and rebuilds the book.')) return;
+        if (!window.confirm('Start the automatic quality pass?\n\nIt checks every passage on this computer, then lists the flagged ones so you can listen and tick the ones to redo. Nothing is regenerated until you click Redo.')) return;
         runQualityPass(jobId, true);
     });
     runQualityPass(jobId, false);
+    document.getElementById('flag-review-open')?.addEventListener('click', () => {
+        const panel = document.getElementById('flag-review');
+        if (panel && !panel.hidden) { panel.hidden = true; return; }
+        loadFlagReview(jobId, true);
+    });
+    loadFlagReview(jobId, false);
     document.getElementById('build-preview-run')?.addEventListener('click', () => runBuildPreview(jobId));
     document.querySelectorAll('.bulk-speaker-tempo-save').forEach((button) => button.addEventListener('click', () => {
         const speaker = button.dataset.speaker;
@@ -2736,6 +2744,236 @@ async function runBuildPreview(jobId) {
     }
 }
 
+const flagReviewState = {jobId: null, data: null, ticked: new Set(), initialised: false};
+
+const FLAG_REASON_LABELS = {
+    'number': 'Number written as digits',
+    'sound-alike': 'Sounds the same',
+    'joined': 'Same words, split differently',
+    'small word': 'Small word',
+    'accepted': 'Accepted spelling',
+};
+
+async function loadFlagReview(jobId, open) {
+    const button = document.getElementById('flag-review-open');
+    try {
+        const response = await fetch(`/api/library/${jobId}/speech-check/review`);
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.error || 'Could not load flagged passages');
+        if (flagReviewState.jobId !== jobId) {
+            flagReviewState.jobId = jobId;
+            flagReviewState.ticked = new Set();
+            flagReviewState.initialised = false;
+        }
+        flagReviewState.data = data;
+        if (!flagReviewState.initialised) {
+            data.items.filter((item) => item.verdict === 'likely' && item.decision !== 'fine')
+                .forEach((item) => flagReviewState.ticked.add(item.chunk_id));
+            flagReviewState.initialised = true;
+        }
+        const open_items = data.items.filter((item) => item.decision !== 'fine');
+        if (button) {
+            button.hidden = data.items.length === 0;
+            button.textContent = `Review flagged (${open_items.length})`;
+        }
+        if (open) renderFlagReview(jobId);
+    } catch (error) {
+        if (button) button.hidden = true;
+        if (open) {
+            const panel = document.getElementById('flag-review');
+            if (panel) { panel.hidden = false; panel.textContent = error.message; }
+        }
+    }
+}
+
+function flagSegmentsHtml(segments, side) {
+    return (segments || []).map((segment) => {
+        if (segment.missing !== undefined) {
+            return side === 'script'
+                ? `<mark class="flag-missing" title="Heard, but not in the script">+ ${escapeHtml(segment.missing)}</mark>`
+                : `<mark class="flag-missing" title="In the script, but not heard">− ${escapeHtml(segment.missing)}</mark>`;
+        }
+        return segment.mark ? `<mark class="flag-word">${escapeHtml(segment.text)}</mark>` : escapeHtml(segment.text);
+    }).join('');
+}
+
+function flagNeighbourHtml(label, passage, item) {
+    if (!passage) return '';
+    const chapter = passage.chapter && passage.chapter !== item.chapter ? ` (${escapeHtml(passage.chapter)})` : '';
+    return `<div class="flag-passage flag-passage-neighbour"><span class="flag-label">${label}</span>
+        <span><span class="flag-speaker">${escapeHtml(passage.speaker)}${chapter}:</span> ${escapeHtml(passage.text)}</span></div>`;
+}
+
+function flagItemHtml(item) {
+    const changes = item.differences.map((d, index) => {
+        const what = d.kind === 'insert' ? `added “${escapeHtml(d.heard)}”`
+            : d.kind === 'delete' ? `skipped “${escapeHtml(d.expected)}”`
+            : `“${escapeHtml(d.expected)}” heard as “${escapeHtml(d.heard)}”`;
+        const reason = d.reason
+            ? `<span class="flag-reason" title="Probably the checker, not the voice">${escapeHtml(FLAG_REASON_LABELS[d.reason] || d.reason)}</span>`
+            : '';
+        const accept = !d.reason && d.expected && d.heard
+            ? `<button type="button" class="btn btn-ghost btn-xs flag-accept" data-diff="${index}"
+                 title="Use this when the voice says the word correctly and only the checker spells it differently">Accept “${escapeHtml(d.heard)}” for “${escapeHtml(d.expected)}” in this book</button>`
+            : (d.reason === 'accepted'
+                ? `<button type="button" class="btn btn-ghost btn-xs flag-unaccept" data-diff="${index}">Stop accepting “${escapeHtml(d.heard)}”</button>` : '');
+        return `<li class="flag-change"><span>${what}</span>${reason}${accept}</li>`;
+    }).join('');
+    const ticked = flagReviewState.ticked.has(item.chunk_id);
+    const fine = item.decision === 'fine';
+    return `<div class="flag-item${fine ? ' flag-item-fine' : ''}" data-chunk-id="${libraryEscapeAttr(item.chunk_id)}">
+        <div class="flag-item-head">
+            <label class="flag-tick"><input type="checkbox" class="flag-redo" ${ticked ? 'checked' : ''} ${fine ? 'disabled' : ''}> Redo</label>
+            <span class="flag-where">${escapeHtml(item.chapter || '')}</span>
+            <button type="button" class="btn btn-ghost btn-xs flag-fine">${fine ? 'Undo “sounds right”' : 'Sounds right'}</button>
+        </div>
+        ${flagNeighbourHtml('Before', item.previous, item)}
+        <div class="flag-passage flag-passage-this"><span class="flag-label">Script</span>
+            <span><span class="flag-speaker">${escapeHtml(item.speaker)}:</span> ${flagSegmentsHtml(item.script_marked, 'script')}</span></div>
+        <div class="flag-passage flag-passage-heard"><span class="flag-label">Heard</span>
+            <span>${item.status === 'error' ? `Could not check this passage: ${escapeHtml(item.error || '')}` : flagSegmentsHtml(item.heard_marked, 'heard')}</span></div>
+        ${flagNeighbourHtml('After', item.next, item)}
+        <audio class="flag-audio" controls preload="none" src="${libraryEscapeAttr(item.file_url)}"></audio>
+        <ul class="flag-changes">${changes}</ul>
+    </div>`;
+}
+
+function renderFlagReview(jobId) {
+    const panel = document.getElementById('flag-review');
+    const data = flagReviewState.data;
+    if (!panel || !data) return;
+    const groups = [
+        ['likely', 'Most likely real mistakes', 'Ticked for redo. Listen, and untick any that sound right.'],
+        ['maybe', 'Could go either way', 'Listen and tick the ones that sound wrong.'],
+        ['fine', 'Probably the checker, not the voice', 'Numbers, sound-alike words and spellings. Spot-check if you like.'],
+    ];
+    const open_items = data.items.filter((item) => item.decision !== 'fine');
+    const fineItems = data.items.filter((item) => item.decision === 'fine');
+    const sections = groups.map(([key, title, note]) => {
+        const items = open_items.filter((item) => item.verdict === key);
+        if (!items.length) return '';
+        return `<details class="flag-group" ${key !== 'fine' ? 'open' : ''}>
+            <summary><strong>${title}</strong> (${items.length})</summary>
+            <p class="flag-note">${note}</p>${items.map(flagItemHtml).join('')}</details>`;
+    }).join('');
+    const fineSection = fineItems.length
+        ? `<details class="flag-group"><summary><strong>Marked as sounding right</strong> (${fineItems.length})</summary>${fineItems.map(flagItemHtml).join('')}</details>`
+        : '';
+    panel.innerHTML = `
+        <div class="flag-toolbar">
+            <span class="flag-legend">Highlighted words differ between the script and what was heard. Before and After are the neighbouring passages, for context. The player plays only the flagged passage.</span>
+            <button type="button" class="btn btn-sm btn-ghost" id="flag-play-all">Play in order</button>
+            <button type="button" class="btn btn-sm btn-primary" id="flag-redo-run"></button>
+            <button type="button" class="btn btn-sm btn-ghost" id="flag-review-close">Close</button>
+        </div>
+        ${open_items.length || fineItems.length ? sections + fineSection : '<p class="flag-note">Nothing flagged. Run Check pronunciation first if you have not.</p>'}`;
+    panel.hidden = false;
+    updateFlagRedoButton();
+    wireFlagReview(jobId, panel);
+}
+
+function updateFlagRedoButton() {
+    const button = document.getElementById('flag-redo-run');
+    const data = flagReviewState.data;
+    if (!button || !data) return;
+    const count = flagReviewState.ticked.size;
+    button.disabled = count === 0;
+    button.textContent = count === 0 ? 'Redo ticked passages'
+        : `Redo ${count} ticked passage${count === 1 ? '' : 's'}${data.cloud ? ` (${count} request${count === 1 ? '' : 's'} to the voice service)` : ''}`;
+}
+
+function wireFlagReview(jobId, panel) {
+    const audios = Array.from(panel.querySelectorAll('.flag-item:not(.flag-item-fine) .flag-audio'));
+    let playAll = false;
+    audios.forEach((audio, index) => {
+        audio.addEventListener('play', () => audios.forEach((other) => { if (other !== audio) other.pause(); }));
+        audio.addEventListener('ended', () => {
+            const next = audios[index + 1];
+            if (playAll && next) {
+                next.closest('details')?.setAttribute('open', '');
+                next.scrollIntoView({block: 'center', behavior: 'smooth'});
+                next.play().catch(() => {});
+            }
+        });
+    });
+    panel.querySelector('#flag-play-all')?.addEventListener('click', () => {
+        playAll = true;
+        if (audios[0]) { audios[0].scrollIntoView({block: 'center'}); audios[0].play().catch(() => {}); }
+    });
+    panel.querySelector('#flag-review-close')?.addEventListener('click', () => { panel.hidden = true; });
+    panel.querySelectorAll('.flag-redo').forEach((box) => box.addEventListener('change', () => {
+        const id = box.closest('.flag-item')?.dataset.chunkId;
+        if (!id) return;
+        if (box.checked) flagReviewState.ticked.add(id); else flagReviewState.ticked.delete(id);
+        updateFlagRedoButton();
+    }));
+    panel.querySelectorAll('.flag-fine').forEach((button) => button.addEventListener('click', async () => {
+        const id = button.closest('.flag-item')?.dataset.chunkId;
+        const item = flagReviewState.data.items.find((i) => i.chunk_id === id);
+        if (!item) return;
+        const decision = item.decision === 'fine' ? null : 'fine';
+        button.disabled = true;
+        const ok = await postFlagReview(jobId, 'decision', {chunk_id: id, decision});
+        if (ok) {
+            if (decision) flagReviewState.ticked.delete(id);
+            await loadFlagReview(jobId, true);
+        } else {
+            button.disabled = false;
+        }
+    }));
+    const spelling = async (button, accept) => {
+        const id = button.closest('.flag-item')?.dataset.chunkId;
+        const item = flagReviewState.data.items.find((i) => i.chunk_id === id);
+        const diff = item?.differences[Number(button.dataset.diff)];
+        if (!diff) return;
+        button.disabled = true;
+        if (await postFlagReview(jobId, 'accept-spelling', {expected: diff.expected, heard: diff.heard, accept})) {
+            await loadFlagReview(jobId, true);
+        } else {
+            button.disabled = false;
+        }
+    };
+    panel.querySelectorAll('.flag-accept').forEach((b) => b.addEventListener('click', () => spelling(b, true)));
+    panel.querySelectorAll('.flag-unaccept').forEach((b) => b.addEventListener('click', () => spelling(b, false)));
+    panel.querySelector('#flag-redo-run')?.addEventListener('click', async () => {
+        const ids = Array.from(flagReviewState.ticked);
+        const data = flagReviewState.data;
+        if (!ids.length) return;
+        if (ids.length > data.max_regenerations) {
+            alert(`Tick at most ${data.max_regenerations} passages at a time.`);
+            return;
+        }
+        const cost = data.cloud ? `\n\nThis sends ${ids.length} request${ids.length === 1 ? '' : 's'} to the voice service.` : '';
+        if (!window.confirm(`Regenerate ${ids.length} ticked passage${ids.length === 1 ? '' : 's'}?${cost}\n\nThe new takes are checked again and the book is rebuilt.`)) return;
+        const status = document.getElementById('quality-pass-status');
+        try {
+            const response = await fetch(`/api/library/${jobId}/speech-check/redo`, {method: 'POST',
+                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({chunk_ids: ids})});
+            const state = await response.json();
+            if (!response.ok || !state.success) throw new Error(state.error || 'Redo failed to start');
+            flagReviewState.ticked.clear();
+            panel.hidden = true;
+            if (status) { status.textContent = state.message || 'Starting…'; status.dataset.wasRunning = '1'; }
+            runQualityPass(jobId, false);
+        } catch (error) {
+            alert(error.message);
+        }
+    });
+}
+
+async function postFlagReview(jobId, action, body) {
+    try {
+        const response = await fetch(`/api/library/${jobId}/speech-check/${action}`, {method: 'POST',
+            headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.error || 'Could not save');
+        return true;
+    } catch (error) {
+        alert(error.message);
+        return false;
+    }
+}
+
 async function runQualityPass(jobId, start) {
     const status = document.getElementById('quality-pass-status');
     const button = document.getElementById('quality-pass-run');
@@ -2750,6 +2988,10 @@ async function runQualityPass(jobId, start) {
         if (button) button.disabled = Boolean(state.running);
         if (state.running && chunkReviewModalJobId === jobId) {
             setTimeout(() => runQualityPass(jobId, false), 3000);
+        } else if (!start && state.stage === 'review' && status && status.dataset.wasRunning === '1') {
+            status.dataset.wasRunning = '';
+            loadFlagReview(jobId, true);
+            return;
         } else if (!start && state.stage === 'done' && status && status.dataset.wasRunning === '1') {
             status.dataset.wasRunning = '';
             restoreToReview(jobId);

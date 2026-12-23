@@ -13146,35 +13146,58 @@ def _settings_change_allowed() -> bool:
                 and not _network_api_settings_admin(config))
 
 
-def _flagged_chunks(job_dir: Path) -> List[Dict[str, Any]]:
-    meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
-    results = speech_check.load_results(job_dir)
-    flagged = []
-    for chunk in meta.get("chunks") or []:
-        entry = speech_check.current_result(results, chunk, job_dir)
-        if entry and entry.get("status") == "mismatch":
-            flagged.append(chunk)
-    return flagged
-
-
 def _set_quality_pass(job_id: str, **changes: Any) -> None:
     with _quality_pass_lock:
         _quality_pass_state.setdefault(job_id, {}).update(changes)
 
 
+def _speech_check_review_items(job_id: str, job_dir: Path) -> List[Dict[str, Any]]:
+    meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
+    chunks = list(meta.get("chunks") or [])
+    titles: Dict[str, str] = {}
+    try:
+        manifest = json.loads((job_dir / "review_manifest.json").read_text(encoding="utf-8"))
+        for chapter in manifest.get("chapters") or []:
+            for rel in chapter.get("chunk_files") or []:
+                titles[str(rel).replace("\\", "/")] = str(chapter.get("title") or "")
+    except (OSError, ValueError):
+        pass
+    items = speech_check.review_items(job_dir, chunks, titles)
+    for item in items:
+        item["file_url"] = f"/static/audio/{job_id}/{item['relative_file'].replace(chr(92), '/')}"
+    return items
+
+
 def _run_quality_pass(job_id: str, job_dir: Path, model: str) -> None:
-    """Check pronunciation, regenerate flagged passages once, re-check, rebuild."""
+    """Check pronunciation, then stop so a person can review the flags before anything is regenerated."""
     try:
         transcriber = speech_check.Transcriber(model)
         _set_quality_pass(job_id, stage="check", message="Checking pronunciation…")
         speech_check.check_job(job_dir, transcriber, progress=lambda done, total: _set_quality_pass(
             job_id, message=(f"Checking pronunciation: {done} of {total}" if done else
                          f"Loading the speech model, then checking {total} passages (about a minute)…")))
-        flagged = _flagged_chunks(job_dir)
-        _set_quality_pass(job_id, flagged=len(flagged))
-        to_fix = flagged[:QUALITY_PASS_MAX_REGENERATIONS]
+        items = _speech_check_review_items(job_id, job_dir)
+        open_items = [i for i in items if i.get("decision") != "fine"]
+        likely = sum(1 for i in open_items if i["verdict"] == speech_check.LIKELY)
+        _set_quality_pass(job_id, flagged=len(open_items), stage="review",
+                          message=(f"{len(open_items)} passages to review ({likely} likely mistakes). Listen, tick the "
+                                   "ones that sound wrong, then Redo ticked passages." if open_items else
+                                   "No passages to review. Nothing needs regenerating."))
+    except Exception as exc:
+        logger.error("Quality pass failed for %s: %s", job_id, exc, exc_info=True)
+        _set_quality_pass(job_id, stage="error", message=f"Quality pass stopped: {exc}")
+    finally:
+        _set_quality_pass(job_id, running=False, finished_at=datetime.now().isoformat())
+
+
+def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str]) -> None:
+    """Regenerate the passages a person ticked, check the new takes, rebuild the book."""
+    try:
+        meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
+        by_id = {str(c.get("id")): c for c in meta.get("chunks") or []}
+        to_fix = [by_id[cid] for cid in chunk_ids if cid in by_id]
         if to_fix:
-            _set_quality_pass(job_id, stage="regenerate", message=f"Regenerating {len(to_fix)} flagged passages…")
+            _set_quality_pass(job_id, stage="regenerate", message=f"Regenerating {len(to_fix)} ticked passages…")
             with app.test_request_context(method="POST"):
                 restore = restore_library_item_to_review(job_id)
             restore_response = restore[0] if isinstance(restore, tuple) else restore
@@ -13187,27 +13210,111 @@ def _run_quality_pass(job_id: str, job_dir: Path, model: str) -> None:
                     tasks = (jobs.get(job_id) or {}).get("regen_tasks") or {}
                     states = [tasks.get(str(c.get("id")), {}).get("status") for c in to_fix]
                 done = sum(1 for state in states if state in {"completed", "failed"})
-                _set_quality_pass(job_id, message=f"Regenerating flagged passages: {done} of {len(to_fix)}")
+                _set_quality_pass(job_id, message=f"Regenerating ticked passages: {done} of {len(to_fix)}")
                 if done == len(to_fix):
                     break
                 time.sleep(2)
             failed = sum(1 for state in states if state == "failed")
             _set_quality_pass(job_id, regenerated=len(to_fix) - failed, regeneration_failed=failed,
                               stage="recheck", message="Checking the new takes…")
-            speech_check.check_job(job_dir, transcriber)
-        still = _flagged_chunks(job_dir)
+            if speech_check.Transcriber.available():
+                speech_check.check_job(job_dir, speech_check.Transcriber(model))
+        redone = {str(c.get("id")) for c in to_fix}
+        still = [i for i in _speech_check_review_items(job_id, job_dir)
+                 if i["chunk_id"] in redone and i.get("decision") != "fine"]
         _set_quality_pass(job_id, still_flagged=len(still), stage="rebuild", message="Rebuilding chapters…")
         _rebuild_library_all(job_id)
-        summary = (f"Done: {len(flagged)} passages flagged, {len(to_fix)} regenerated"
-                   + (f" ({len(flagged) - len(to_fix)} over the limit of {QUALITY_PASS_MAX_REGENERATIONS} left)"
-                      if len(flagged) > len(to_fix) else "")
-                   + f", {len(still)} still flagged (listen to these), book rebuilt.")
-        _set_quality_pass(job_id, stage="done", message=summary)
+        failed_note = f", {failed} failed" if to_fix and failed else ""
+        _set_quality_pass(job_id, stage="done", message=(
+            f"Done: {len(to_fix)} passages regenerated{failed_note}, {len(still)} still flagged "
+            "(listen to these in Review flagged), book rebuilt."))
     except Exception as exc:
-        logger.error("Quality pass failed for %s: %s", job_id, exc, exc_info=True)
-        _set_quality_pass(job_id, stage="error", message=f"Quality pass stopped: {exc}")
+        logger.error("Redo failed for %s: %s", job_id, exc, exc_info=True)
+        _set_quality_pass(job_id, stage="error", message=f"Redo stopped: {exc}")
     finally:
         _set_quality_pass(job_id, running=False, finished_at=datetime.now().isoformat())
+
+
+def _book_dir_or_none(job_id: str) -> Optional[Path]:
+    job_dir = OUTPUT_DIR / job_id
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id or "") or not (job_dir / "chunks_metadata.json").exists():
+        return None
+    return job_dir
+
+
+@app.route('/api/library/<job_id>/speech-check/review', methods=['GET'])
+def library_speech_check_review(job_id):
+    """Flagged passages with context, sorted for listening."""
+    job_dir = _book_dir_or_none(job_id)
+    if not job_dir:
+        return jsonify({"success": False, "error": "No chunk data available for this item"}), 404
+    meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
+    items = _speech_check_review_items(job_id, job_dir)
+    results = speech_check.load_results(job_dir)
+    return jsonify({"success": True, "items": items, "cloud": str(meta.get("engine") or "") in CLOUD_TTS_ENGINES,
+                    "accepted_spellings": results.get("accepted_spellings") or {},
+                    "max_regenerations": QUALITY_PASS_MAX_REGENERATIONS})
+
+
+@app.route('/api/library/<job_id>/speech-check/decision', methods=['POST'])
+def library_speech_check_decision(job_id):
+    """Mark a flagged passage as sounding right ("fine"), or clear that."""
+    job_dir = _book_dir_or_none(job_id)
+    if not job_dir:
+        return jsonify({"success": False, "error": "No chunk data available for this item"}), 404
+    data = request.get_json(silent=True) or {}
+    meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
+    chunk = next((c for c in meta.get("chunks") or [] if str(c.get("id")) == str(data.get("chunk_id"))), None)
+    decision = data.get("decision")
+    if not chunk or decision not in (None, "fine"):
+        return jsonify({"success": False, "error": "Unknown passage or decision."}), 400
+    try:
+        speech_check.set_decision(job_dir, chunk, decision)
+    except OSError as exc:
+        return jsonify({"success": False, "error": f"Could not save: {exc}"}), 500
+    return jsonify({"success": True})
+
+
+@app.route('/api/library/<job_id>/speech-check/accept-spelling', methods=['POST'])
+def library_speech_check_accept_spelling(job_id):
+    """Accept what the checker heard as a correct reading of a word, everywhere in this book."""
+    job_dir = _book_dir_or_none(job_id)
+    if not job_dir:
+        return jsonify({"success": False, "error": "No chunk data available for this item"}), 404
+    data = request.get_json(silent=True) or {}
+    expected, heard = str(data.get("expected") or "").strip(), str(data.get("heard") or "").strip()
+    if not expected or not heard or len(expected) > 80 or len(heard) > 80:
+        return jsonify({"success": False, "error": "Give the script word and what was heard."}), 400
+    spellings = speech_check.set_accepted_spelling(job_dir, expected, heard, bool(data.get("accept", True)))
+    return jsonify({"success": True, "accepted_spellings": spellings})
+
+
+@app.route('/api/library/<job_id>/speech-check/redo', methods=['POST'])
+def library_speech_check_redo(job_id):
+    """Regenerate only the passages a person ticked, then re-check and rebuild."""
+    job_dir = _book_dir_or_none(job_id)
+    if not job_dir:
+        return jsonify({"success": False, "error": "No chunk data available for this item"}), 404
+    if not (job_dir / "review_manifest.json").exists():
+        return jsonify({"success": False, "error": "This book has no review data to rebuild from."}), 400
+    data = request.get_json(silent=True) or {}
+    chunk_ids = list(dict.fromkeys(str(c) for c in (data.get("chunk_ids") or [])))
+    if not chunk_ids:
+        return jsonify({"success": False, "error": "Tick at least one passage to redo."}), 400
+    if len(chunk_ids) > QUALITY_PASS_MAX_REGENERATIONS:
+        return jsonify({"success": False, "error": (
+            f"Tick at most {QUALITY_PASS_MAX_REGENERATIONS} passages at a time.")}), 400
+    with _quality_pass_lock:
+        if (_quality_pass_state.get(job_id) or {}).get("running"):
+            return jsonify({"success": False, "error": "A check or redo is already running for this book."}), 409
+        _quality_pass_state[job_id] = {"running": True, "stage": "start", "message": "Starting…",
+                                       "started_at": datetime.now().isoformat()}
+    model = str(load_config().get("speech_check_model") or speech_check.DEFAULT_MODEL)
+    threading.Thread(target=_run_redo, args=(job_id, job_dir, model, chunk_ids),
+                     name=f"redo-{job_id[:8]}", daemon=True).start()
+    with _quality_pass_lock:
+        state = dict(_quality_pass_state[job_id])
+    return jsonify({"success": True, **state})
 
 
 @app.route('/api/library/<job_id>/quality-pass', methods=['GET', 'POST'])
