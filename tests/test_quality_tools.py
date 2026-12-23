@@ -259,3 +259,21 @@ def test_redo_endpoint_refuses_a_stale_rewrite(app_module, tmp_path):
     response = app_module.app.test_client().post('/api/library/book1/speech-check/redo', json={
         'chunk_ids': ['1-0'], 'rewrites': {'1-0': [{'start': 0, 'end': 4, 'original': 'Lead', 'text': 'Led'}]}})
     assert response.status_code == 400 and 'no longer there' in response.get_json()['error']
+
+
+def test_words_not_to_check_clear_existing_flags_in_every_view(app_module, monkeypatch, tmp_path):
+    job = make_book(tmp_path)
+    FakeTranscriber.heard = {'tts_chunk_000000.wav': ['Golf. Probably golf.'],
+                             'tts_chunk_000001.wav': ['No.'], 'tts_chunk_000002.wav': ['She said it twice.']}
+    monkeypatch.setattr(speech_check, 'Transcriber', FakeTranscriber)
+    speech_check.check_job(job, FakeTranscriber())
+    client = app_module.app.test_client()
+    assert len(client.get('/api/library/book1/speech-check/review').get_json()['items']) == 1
+    assert client.get('/api/library/book1/speech-check').get_json()['summary']['mismatch'] == 1
+    words = client.post('/api/speech-check/ignore-words', json={'add': 'Gold'}).get_json()['words']
+    assert words == ['Gold']
+    assert client.post('/api/speech-check/ignore-words', json={'add': 'gold'}).get_json()['words'] == ['Gold']
+    assert client.get('/api/library/book1/speech-check/review').get_json()['items'] == []
+    assert client.get('/api/library/book1/speech-check').get_json()['summary']['mismatch'] == 0
+    assert client.post('/api/speech-check/ignore-words', json={'remove': 'GOLD'}).get_json()['words'] == []
+    assert len(client.get('/api/library/book1/speech-check/review').get_json()['items']) == 1

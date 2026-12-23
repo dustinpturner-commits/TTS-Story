@@ -46,6 +46,7 @@ At the top of chunk review:
   - click **Sounds right** to move it to **Marked as sounding right** (cleared again if the passage gets a new take);
   - **Accept “kress” for “cress” in this book** when only the checker spells a name differently;
   - **Say it as…** to type how the voice should say the highlighted words (for example a respelled name). Only the redo uses this; the script text stays as written.
+  - **Don't check "Cress"** to add a word to **Words not to check** (Settings → Audio & generation). The check never flags those script words again, in any book, and passages already checked are cleared at once. Edit or remove words in Settings.
 - **Redo ticked passages** asks before it starts and says how many requests a cloud voice will use (at most 50 at a time). It regenerates only the ticked passages, checks the new takes and rebuilds the book.
 - **Preview first minute** builds about a minute of the first chapter with the book's current pause, loudness and speed settings, so you can hear a change before rebuilding.
 

@@ -246,13 +246,25 @@ def _save(job_dir: Path, results: Dict[str, Any]) -> None:
     write_json_atomic(Path(job_dir) / RESULTS_FILE, results)
 
 
-def summarize(results: Dict[str, Any], chunks: List[Dict[str, Any]], job_dir: Path) -> Dict[str, int]:
+def still_flagged(entry: Dict[str, Any], chunk: Dict[str, Any], results: Dict[str, Any],
+                  ignored: Optional[set] = None) -> bool:
+    """A saved mismatch that still has differences under today's rules and lists."""
+    if entry.get("status") == "error":
+        return True
+    if entry.get("status") != "mismatch":
+        return False
+    return bool(review_differences(chunk.get("text") or "", entry.get("heard") or "",
+                                   accepted=results.get("accepted_spellings") or {}, ignored=ignored))
+
+
+def summarize(results: Dict[str, Any], chunks: List[Dict[str, Any]], job_dir: Path,
+              ignored: Optional[set] = None) -> Dict[str, int]:
     counts = {"checked": 0, "mismatch": 0, "error": 0}
     for chunk in chunks:
         entry = current_result(results, chunk, job_dir)
         if entry:
             counts["checked"] += 1
-            if entry.get("status") in ("mismatch", "error"):
+            if still_flagged(entry, chunk, results, ignored):
                 counts[entry["status"]] += 1
     return counts
 
@@ -384,10 +396,19 @@ def marked_segments(text: str, spans: List[tuple], marks: List[tuple]) -> List[D
     return segments
 
 
+def ignore_set(entries) -> set:
+    """Normalised words from a "words not to check" list (strings, one or more words each)."""
+    result = set()
+    for entry in entries or []:
+        result.update(words(str(entry)))
+    return result
+
+
 def review_differences(script: str, heard: str, *, before: Optional[List[str]] = None,
                        after: Optional[List[str]] = None,
                        accepted: Optional[Dict[str, List[str]]] = None,
-                       marked: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+                       marked: Optional[Dict[str, Any]] = None,
+                       ignored: Optional[set] = None) -> List[Dict[str, Any]]:
     """Each difference with a few words of context on both sides.
 
     ``before``/``after`` are the words of the neighbouring passages; they are
@@ -407,6 +428,8 @@ def review_differences(script: str, heard: str, *, before: Optional[List[str]] =
             continue
         if tag == "replace" and len(e) == len(h) and all(_close(a, b) for a, b in zip(e, h)):
             continue
+        if ignored and e and all(word in ignored for word in e):
+            continue  # on the "words not to check" list
         script_marks.append((i1, i2, " ".join(h)))
         heard_marks.append((j1, j2, " ".join(e)))
         script_before = expected[max(0, i1 - n):i1]
@@ -450,7 +473,8 @@ def verdict(differences: List[Dict[str, Any]], passage_words: int, status: str =
 
 
 def review_items(job_dir: Path, chunks: List[Dict[str, Any]],
-                 chapter_titles: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+                 chapter_titles: Optional[Dict[str, str]] = None,
+                 ignored: Optional[set] = None) -> List[Dict[str, Any]]:
     """Flagged passages of a job, sorted for listening, with the person's decisions."""
     results = load_results(job_dir)
     accepted = results.get("accepted_spellings") or {}
@@ -478,7 +502,8 @@ def review_items(job_dir: Path, chunks: List[Dict[str, Any]],
         after = words(next_passage["text"]) if next_passage else []
         marked: Dict[str, Any] = {}
         differences = review_differences(chunk.get("text") or "", entry.get("heard") or "",
-                                         before=before, after=after, accepted=accepted, marked=marked)
+                                         before=before, after=after, accepted=accepted, marked=marked,
+                                         ignored=ignored)
         if entry.get("status") == "mismatch" and not differences:
             continue
         chunk_id = str(chunk.get("id"))

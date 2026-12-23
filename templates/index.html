@@ -11,7 +11,7 @@
     <link rel="stylesheet" href="/static/css/studio-generate.css?v=1">
     <link rel="stylesheet" href="/static/css/studio-cast.css?v=2">
     <link rel="stylesheet" href="/static/css/studio-queue.css?v=2">
-    <link rel="stylesheet" href="/static/css/studio-library.css?v=5">
+    <link rel="stylesheet" href="/static/css/studio-library.css?v=6">
     <link rel="stylesheet" href="/static/css/studio-voices.css?v=1">
     <link rel="stylesheet" href="/static/css/studio-settings.css?v=2">
     <link rel="stylesheet" href="/static/css/tutorial.css?v=5">
@@ -2438,6 +2438,15 @@
                                     </div>
                                     <small>Used by Check pronunciation and the automatic quality pass in Library review. Installs the faster-whisper package into TTS-Story&rsquo;s environment; the speech model (about 1.5&nbsp;GB) downloads on first use. Runs on this computer only.</small>
                                 </div>
+                                <div class="form-group settings-field-wide">
+                                    <label for="speech-check-ignore-words">Words not to check</label>
+                                    <textarea id="speech-check-ignore-words" rows="3" placeholder="Cress&#10;Tuppence"></textarea>
+                                    <div class="speech-install-row">
+                                        <button type="button" class="btn btn-sm btn-secondary" id="speech-check-ignore-save">Save list</button>
+                                        <span id="speech-check-ignore-status" role="status"></span>
+                                    </div>
+                                    <small>One word or phrase per line. The pronunciation check never flags these script words in any book, including passages already checked. Use it for names that always sound right but that the checker spells differently.</small>
+                                </div>
                                 <div class="form-group">
                                     <label for="pause-marker-three-seconds">*** pause</label>
                                     <div class="input-unit"><input type="number" id="pause-marker-three-seconds" value="0.25" min="0" max="30" step="0.05"><span>sec</span></div>
@@ -3398,9 +3407,9 @@
     <script src="/static/js/breeze-api.js?v=5"></script>
     <script src="/static/js/gemini-tts.js?v=15"></script>
     <script src="/static/js/queue.js?v=10"></script>
-<script src="/static/js/library.js?v=72"></script>
+<script src="/static/js/library.js?v=73"></script>
 <script src="/static/js/voice-manager.js?v=20"></script>
-<script src="/static/js/settings.js?v=45"></script>
+<script src="/static/js/settings.js?v=46"></script>
     <script src="/static/js/tutorial.js?v=10"></script>
     <script src="/static/js/studio.js?v=1"></script>
     <script src="/static/js/manuscript-view.js?v=1"></script>

@@ -330,6 +330,8 @@ DEFAULT_CONFIG = {
     "chunk_leveling": False,
     # Local speech recognition model for the Library pronunciation check.
     "speech_check_model": "distil-large-v3",
+    # Words the pronunciation check never flags (names that always sound right, etc.).
+    "speech_check_ignore_words": [],
     # Speed changes per speaker applied when passages are joined (pitch kept),
     # e.g. "narrator=1.03"; adjusts finished audio without regenerating.
     "speaker_tempo": "",
@@ -13093,13 +13095,54 @@ _speech_check_state: Dict[str, Dict[str, Any]] = {}
 _speech_check_lock = threading.Lock()
 
 
+def _speech_check_ignore_list(config: Optional[Dict[str, Any]] = None) -> List[str]:
+    raw = (config or load_config()).get("speech_check_ignore_words") or []
+    if isinstance(raw, str):
+        raw = re.split(r"[,\n]", raw)
+    seen, result = set(), []
+    for entry in raw:
+        entry = " ".join(str(entry).split())[:60]
+        if entry and entry.lower() not in seen:
+            seen.add(entry.lower())
+            result.append(entry)
+    return result[:500]
+
+
+def _speech_check_ignored() -> set:
+    return speech_check.ignore_set(_speech_check_ignore_list())
+
+
+@app.route('/api/speech-check/ignore-words', methods=['GET', 'POST'])
+@_serialized_config_settings
+def speech_check_ignore_words():
+    """The pronunciation check's "words not to check" list (all books)."""
+    if request.method == 'POST':
+        if not _settings_change_allowed():
+            return jsonify({"success": False, "error": "Only an administrator can change this list."}), 403
+        data = request.get_json(silent=True) or {}
+        config = load_config()
+        current = _speech_check_ignore_list(config)
+        if "words" in data:
+            words_in = data.get("words")
+            current = _speech_check_ignore_list({"speech_check_ignore_words": words_in if isinstance(words_in, (list, str)) else []})
+        if data.get("add"):
+            current = _speech_check_ignore_list({"speech_check_ignore_words": current + [str(data["add"])]})
+        if data.get("remove"):
+            target = " ".join(str(data["remove"]).split()).lower()
+            current = [w for w in current if w.lower() != target]
+        config["speech_check_ignore_words"] = current
+        save_config(config)
+    return jsonify({"success": True, "words": _speech_check_ignore_list()})
+
+
 def _speech_check_status(job_id: str, job_dir: Path) -> Dict[str, Any]:
     with _speech_check_lock:
         state = dict(_speech_check_state.get(job_id) or {})
     summary = {}
     try:
         meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
-        summary = speech_check.summarize(speech_check.load_results(job_dir), meta.get("chunks") or [], job_dir)
+        summary = speech_check.summarize(speech_check.load_results(job_dir), meta.get("chunks") or [], job_dir,
+                                         _speech_check_ignored())
     except (OSError, ValueError):
         pass
     return {"success": True, "available": speech_check.Transcriber.available(), **state, "summary": summary}
@@ -13171,7 +13214,7 @@ def _speech_check_review_items(job_id: str, job_dir: Path) -> List[Dict[str, Any
                 titles[str(rel).replace("\\", "/")] = str(chapter.get("title") or "")
     except (OSError, ValueError):
         pass
-    items = speech_check.review_items(job_dir, chunks, titles)
+    items = speech_check.review_items(job_dir, chunks, titles, _speech_check_ignored())
     for item in items:
         item["file_url"] = f"/static/audio/{job_id}/{item['relative_file'].replace(chr(92), '/')}"
     return items
@@ -13564,6 +13607,7 @@ def get_library_item_chunks(job_id):
         chunks = chunks_meta.get("chunks") or []
         chunks.sort(key=lambda c: c.get("order_index") if c.get("order_index") is not None else float('inf'))
         speech_results = speech_check.load_results(job_dir)
+        ignored_words = _speech_check_ignored()
         for chunk in chunks:
             saved_strength = (jobs.get(job_id, {}).get("config_snapshot") or {}).get(
                 "index_tts_emotion_strength", chunks_meta.get("index_tts_emotion_strength", 0.6))
@@ -13572,6 +13616,9 @@ def get_library_item_chunks(job_id):
             if rel_file:
                 chunk["file_url"] = f"/static/audio/{job_id}/{rel_file}"
             checked = speech_check.current_result(speech_results, chunk, job_dir)
+            if checked and checked.get("status") == "mismatch" and not speech_check.still_flagged(
+                    checked, chunk, speech_results, ignored_words):
+                checked = None  # everything it flagged is accepted or on the "words not to check" list
             if checked:
                 chunk["speech_check"] = {k: v for k, v in checked.items() if k != "fingerprint"}
 

@@ -3611,3 +3611,43 @@ async function resetSettings() {
         refresh(false);
     }
 })();
+
+
+// Pronunciation check: words never flagged.
+(function setupSpeechCheckIgnoreWords() {
+    const area = () => document.getElementById('speech-check-ignore-words');
+    const status = () => document.getElementById('speech-check-ignore-status');
+    async function call(method, body) {
+        const response = await fetch('/api/speech-check/ignore-words', {method,
+            headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined});
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.error || 'Could not load the list');
+        return data.words || [];
+    }
+    async function load() {
+        if (!area()) return;
+        try {
+            area().value = (await call('GET')).join('\n');
+        } catch (error) {
+            if (status()) status().textContent = error.message;
+        }
+    }
+    document.addEventListener('click', async (event) => {
+        if (event.target?.id !== 'speech-check-ignore-save' || !area()) return;
+        event.target.disabled = true;
+        try {
+            const words = await call('POST', {words: area().value.split(/\n|,/)});
+            area().value = words.join('\n');
+            if (status()) status().textContent = `Saved (${words.length} word${words.length === 1 ? '' : 's'}).`;
+        } catch (error) {
+            if (status()) status().textContent = error.message;
+        } finally {
+            event.target.disabled = false;
+        }
+    });
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', load);
+    } else {
+        load();
+    }
+})();

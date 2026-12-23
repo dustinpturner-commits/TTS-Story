@@ -2768,6 +2768,9 @@ async function loadFlagReview(jobId, open) {
             flagReviewState.notice = '';
         }
         flagReviewState.data = data;
+        const present = new Set(data.items.map((item) => item.chunk_id));
+        flagReviewState.ticked.forEach((id) => { if (!present.has(id)) flagReviewState.ticked.delete(id); });
+        Object.keys(flagReviewState.rewrites).forEach((id) => { if (!present.has(id)) delete flagReviewState.rewrites[id]; });
         if (!flagReviewState.initialised) {
             data.items.filter((item) => item.verdict === 'likely' && item.decision !== 'fine')
                 .forEach((item) => flagReviewState.ticked.add(item.chunk_id));
@@ -2831,7 +2834,11 @@ function flagItemHtml(item) {
                      <button type="button" class="btn btn-secondary btn-xs flag-rewrite-save">Use for redo</button>
                      <button type="button" class="btn btn-ghost btn-xs flag-rewrite-cancel">Cancel</button>
                    </span>`;
-        return `<li class="flag-change"><span>${what}</span>${reason}${accept}${sayAs}</li>`;
+        const ignore = d.expected && d.expected.split(' ').length <= 3
+            ? `<button type="button" class="btn btn-ghost btn-xs flag-ignore" data-word="${libraryEscapeAttr(d.script_original || d.expected)}"
+                 title="Add to Words not to check (Settings → Audio & generation). Applies to every book, including passages already checked.">Don't check “${escapeHtml(d.script_original || d.expected)}”</button>`
+            : '';
+        return `<li class="flag-change"><span>${what}</span>${reason}${accept}${sayAs}${ignore}</li>`;
     }).join('');
     const ticked = flagReviewState.ticked.has(item.chunk_id);
     const fine = item.decision === 'fine';
@@ -3002,6 +3009,27 @@ function wireFlagReview(jobId, panel) {
         delete (flagReviewState.rewrites[id] || {})[button.dataset.diff];
         if (!Object.keys(flagReviewState.rewrites[id] || {}).length) delete flagReviewState.rewrites[id];
         renderFlagReview(jobId);
+    }));
+    panel.querySelectorAll('.flag-ignore').forEach((button) => button.addEventListener('click', async () => {
+        const word = button.dataset.word;
+        button.disabled = true;
+        try {
+            const response = await fetch('/api/speech-check/ignore-words', {method: 'POST',
+                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({add: word})});
+            const data = await response.json();
+            if (!response.ok || !data.success) throw new Error(data.error || 'Could not save');
+            const before = flagReviewState.data.items.length;
+            await loadFlagReview(jobId, false);
+            const cleared = before - flagReviewState.data.items.length;
+            flagReviewState.notice = `“${word}” won't be checked any more; ${cleared} passage${cleared === 1 ? '' : 's'} cleared. Undo in Settings → Audio & generation → Words not to check.`;
+            const scroll = panel.closest('#chunk-review-modal-body') || document.scrollingElement;
+            const top = scroll ? scroll.scrollTop : 0;
+            renderFlagReview(jobId);
+            if (scroll) scroll.scrollTop = top;
+        } catch (error) {
+            alert(error.message);
+            button.disabled = false;
+        }
     }));
     panel.querySelector('#flag-redo-run')?.addEventListener('click', async () => {
         const ids = Array.from(flagReviewState.ticked);
