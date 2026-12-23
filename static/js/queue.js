@@ -2672,7 +2672,28 @@ const REDO_QUEUE_LABELS = {queued: 'Waiting', running: 'Generating…', complete
 function redoQueueTime(value) {
     if (!value) return '';
     const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? '' : date.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+    if (Number.isNaN(date.getTime())) return '';
+    const time = date.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+    return date.toDateString() === new Date().toDateString()
+        ? time : `${date.toLocaleDateString([], {month: 'short', day: 'numeric'})} ${time}`;
+}
+
+// Open a book's Chunk review in the Library, optionally at one flagged passage.
+async function openRedoInLibrary(jobId, chunkId) {
+    document.querySelector('.tab-button[data-tab="library"]')?.click();
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && !document.querySelector(`.library-item-header[data-job-id="${CSS.escape(jobId)}"]`)) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    if (typeof restoreToReview !== 'function') return;
+    await restoreToReview(jobId);
+    if (chunkId && typeof openFlagReviewAt === 'function') {
+        const until = Date.now() + 8000;
+        while (Date.now() < until && !document.getElementById('flag-review-open')) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        await openFlagReviewAt(jobId, chunkId, false);
+    }
 }
 
 async function loadRedoQueue() {
@@ -2695,7 +2716,7 @@ function renderRedoQueue(books) {
     const list = document.getElementById('redo-queue-list');
     if (!list) return;
     if (!books.length) {
-        list.innerHTML = '<div class="queue-empty">No passage redos since TTS-Story started.</div>';
+        list.innerHTML = '<div class="queue-empty">No passage redos yet.</div>';
         return;
     }
     list.innerHTML = books.map((book) => {
@@ -2716,10 +2737,16 @@ function renderRedoQueue(books) {
                 <span class="redo-queue-state" ${p.error ? `title="${escapeHtml(p.error)}"` : ''}>${escapeHtml(state)}</span>
                 <span class="redo-queue-time">${escapeHtml(when)}</span>
                 <span class="redo-queue-text"><span class="redo-queue-speaker">${escapeHtml(p.speaker)}:</span> ${escapeHtml(p.text)}</span>
+                <span class="redo-queue-actions">${p.status === 'completed'
+                    ? `<button type="button" class="btn btn-ghost btn-xs redo-queue-listen" data-job-id="${escapeHtml(book.job_id)}" data-chunk-id="${escapeHtml(p.chunk_id)}"
+                         title="${p.still_flagged ? 'Open it in Review flagged' : 'Open the book in the Library'}">${p.still_flagged ? '▶ Listen' : 'Open'}</button>` : ''}</span>
             </li>`;
         }).join('');
         return `<section class="redo-queue-book">
-            <div class="redo-queue-head"><strong>${escapeHtml(book.title)}</strong><span>${escapeHtml(summary)}</span></div>
+            <div class="redo-queue-head"><strong>${escapeHtml(book.title)}</strong><span>${escapeHtml(summary)}</span>
+                <button type="button" class="btn btn-ghost btn-xs redo-queue-open" data-job-id="${escapeHtml(book.job_id)}">Open in Library</button>
+                <button type="button" class="btn btn-ghost btn-xs redo-queue-clear" data-job-id="${escapeHtml(book.job_id)}" ${book.active ? 'disabled' : ''}>Clear this book's history</button>
+            </div>
             ${run}
             <ul class="redo-queue-rows">${rows}</ul>
         </section>`;
@@ -2741,8 +2768,18 @@ function renderRedoQueue(books) {
         redosView.hidden = !redos;
         if (redos) loadRedoQueue();
     };
-    document.addEventListener('click', (event) => {
+    document.addEventListener('click', async (event) => {
         if (event.target.closest?.('#queue-view-jobs')) show(false);
         if (event.target.closest?.('#queue-view-redos')) show(true);
+        const open = event.target.closest?.('.redo-queue-open');
+        if (open) openRedoInLibrary(open.dataset.jobId, null);
+        const listen = event.target.closest?.('.redo-queue-listen');
+        if (listen) openRedoInLibrary(listen.dataset.jobId, listen.textContent.includes('Listen') ? listen.dataset.chunkId : null);
+        const clear = event.target.closest?.('.redo-queue-clear');
+        if (clear && window.confirm('Clear the redo history for this book? The audio is not changed.')) {
+            await fetch('/api/queue/redos/clear', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({job_id: clear.dataset.jobId})});
+            loadRedoQueue();
+        }
     });
 })();

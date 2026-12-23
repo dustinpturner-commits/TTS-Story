@@ -812,3 +812,10 @@
     white-space: nowrap;
 }
 #queue-tab .redo-queue-paused .redo-queue-state { color: var(--st-accent, #e2a04f); font-style: italic; }
+#queue-tab .redo-queue-row {
+    grid-template-columns: 64px 190px 90px 1fr auto;
+    align-items: center;
+}
+#queue-tab .redo-queue-actions:empty {
+    display: none;
+}

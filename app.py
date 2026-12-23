@@ -171,6 +171,7 @@ from src.engines.gemini_tts_engine import GeminiTemporaryError, GeminiVoiceLibra
 from src.engines.gemini_quota import GeminiQuotaExhausted
 from src.gemini_tts_profiles import TIER_LABELS, optimization_notes, optimized_settings
 from src import speech_check
+from src import redo_history
 from src.breeze_productions import BreezeProductions, ProductionError
 from src.localai_tts_client import LocalAITTSDiscoveryError, discover_localai_tts_catalog
 from src.localai_voice_profiles import (
@@ -232,6 +233,7 @@ CONFIG_FILE = os.environ.get("TTS_STORY_CONFIG_FILE", "config.json")
 OUTPUT_DIR = Path(app.static_folder) / "audio"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_DATA_DIR = Path("data/jobs")
+REDO_HISTORY_PATH = Path("data/passage_redo_history.json")
 JOBS_ARCHIVE_DIR = JOBS_DATA_DIR / "archive"
 JOBS_DB_PATH = JOBS_DATA_DIR / "jobs.db"
 JOBS_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -1938,6 +1940,33 @@ def _update_regen_status(job_id: str, chunk_id: str, **fields):
         regen_tasks = job_entry.setdefault("regen_tasks", {})
         task_state = regen_tasks.setdefault(chunk_id, {})
         task_state.update(fields)
+        finished = task_state.get("status") in redo_history.FINISHED
+        if finished:
+            _, chunk = _find_chunk_record(job_entry, chunk_id)
+            entry_info = dict(job_entry)
+            history_entry = _redo_history_entry(job_id, chunk_id, task_state, chunk)
+    if finished:
+        try:
+            history_entry["title"] = _redo_queue_title(job_id, entry_info)
+            redo_history.record_passage(REDO_HISTORY_PATH, history_entry)
+        except Exception as exc:  # history is a convenience; never fail a regeneration over it
+            logger.warning("Could not save passage redo history: %s", exc)
+
+
+def _redo_history_entry(job_id: str, chunk_id: str, task: Dict[str, Any],
+                        chunk: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    text = str((chunk or {}).get("text") or "")
+    return {
+        "job_id": job_id,
+        "chunk_id": chunk_id,
+        "status": task.get("status") or "queued",
+        "speaker": (chunk or {}).get("speaker") or "",
+        "text": text[:160] + ("…" if len(text) > 160 else ""),
+        "requested_at": task.get("requested_at"),
+        "started_at": task.get("started_at"),
+        "completed_at": task.get("completed_at"),
+        "error": str(task.get("error"))[:200] if task.get("error") else None,
+    }
 
 
 def _chunk_delivery_instruction(chunk: Dict[str, Any]) -> str:
@@ -13385,6 +13414,13 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
                  if i["chunk_id"] in redone and i.get("decision") != "fine"]
         still_ids = {i["chunk_id"] for i in still}
         with _quality_pass_lock:
+            run_started = (_quality_pass_state.get(job_id) or {}).get("started_at")
+        try:
+            redo_history.mark_still_flagged(REDO_HISTORY_PATH, job_id,
+                                            {cid: cid in still_ids for cid in redone}, run_started)
+        except Exception as exc:
+            logger.warning("Could not save passage redo history: %s", exc)
+        with _quality_pass_lock:
             passages = (_quality_pass_state.get(job_id) or {}).get("passages") or []
             for passage in passages:
                 if passage.get("status") == "completed":
@@ -13399,6 +13435,15 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
         _set_quality_pass(job_id, stage="done", message=(
             f"Done: {regenerated} passage{'' if regenerated == 1 else 's'} regenerated{failed_note}{listen}; "
             "book rebuilt."))
+        with _quality_pass_lock:
+            final = dict(_quality_pass_state.get(job_id) or {})
+        try:
+            redo_history.record_run(REDO_HISTORY_PATH, {
+                "job_id": job_id, "started_at": final.get("started_at"),
+                "finished_at": datetime.now().isoformat(), "stage": "done", "running": False,
+                "message": final.get("message")})
+        except Exception as exc:
+            logger.warning("Could not save passage redo history: %s", exc)
     except Exception as exc:
         logger.error("Redo failed for %s: %s", job_id, exc, exc_info=True)
         _set_quality_pass(job_id, stage="error", message=f"Redo stopped: {exc}")
@@ -15053,9 +15098,6 @@ def _compute_queue_positions(pending_ids: List[str], jobs_map: Dict[str, Dict[st
     return {job_id: index + 1 for index, job_id in enumerate(ordered)}
 
 
-REDO_QUEUE_STATUS_ORDER = {"running": 0, "queued": 1, "paused": 2, "failed": 3, "cancelled": 4, "completed": 5}
-
-
 def _redo_queue_title(job_id: str, job_info: Dict[str, Any]) -> str:
     title = _queue_title_hint_from_entry(job_info) or job_info.get("_queue_title") or ""
     if not title:
@@ -15069,8 +15111,11 @@ def _redo_queue_title(job_id: str, job_info: Dict[str, Any]) -> str:
 
 @app.route('/api/queue/redos', methods=['GET'])
 def get_redo_queue():
-    """Passage regenerations (redos) by book: these run beside the job queue, not in it."""
-    books = []
+    """Passage regenerations (redos) by book: live ones plus the saved history.
+
+    Redos run beside the job queue, not in it.
+    """
+    live = []
     with queue_lock:
         snapshot = [(job_id, dict(info), dict(info.get("regen_tasks") or {}))
                     for job_id, info in jobs.items() if info.get("regen_tasks")]
@@ -15079,37 +15124,28 @@ def get_redo_queue():
             run = dict(_quality_pass_state.get(job_id) or {})
         still = {p.get("chunk_id"): p.get("still_flagged") for p in run.get("passages") or []
                  if run.get("kind") == "redo"}
-        passages = []
+        title = _redo_queue_title(job_id, info)
         for chunk_id, task in tasks.items():
             _, chunk = _find_chunk_record(info, chunk_id)
-            text = str((chunk or {}).get("text") or "")
-            passages.append({
-                "chunk_id": chunk_id,
-                "status": task.get("status") or "queued",
-                "speaker": (chunk or {}).get("speaker") or "",
-                "text": text[:160] + ("…" if len(text) > 160 else ""),
-                "requested_at": task.get("requested_at"),
-                "started_at": task.get("started_at"),
-                "completed_at": task.get("completed_at"),
-                "error": str(task.get("error"))[:200] if task.get("error") else None,
-                "still_flagged": still.get(chunk_id),
-            })
-        passages.sort(key=lambda p: (REDO_QUEUE_STATUS_ORDER.get(p["status"], 9), p.get("requested_at") or ""))
-        active = sum(1 for p in passages if p["status"] in ("queued", "running", "paused"))
-        latest = max((p.get("requested_at") or "" for p in passages), default="")
-        books.append({
-            "job_id": job_id,
-            "title": _redo_queue_title(job_id, info),
-            "active": active,
-            "passages": passages,
-            "run": {k: run.get(k) for k in ("kind", "stage", "message", "running", "started_at", "finished_at")}
-            if run else None,
-            "latest": latest,
-        })
-    books.sort(key=lambda b: b["latest"], reverse=True)  # newest first...
-    books.sort(key=lambda b: 0 if b["active"] else 1)    # ...with books that are still working on top
-    return jsonify({"success": True, "books": books,
-                    "active": sum(b["active"] for b in books)})
+            entry = _redo_history_entry(job_id, chunk_id, task, chunk)
+            entry["title"] = title
+            entry["still_flagged"] = still.get(chunk_id)
+            live.append(entry)
+    books = redo_history.books(REDO_HISTORY_PATH, live)
+    for book in books:
+        with _quality_pass_lock:
+            run = dict(_quality_pass_state.get(book["job_id"]) or {})
+        if run.get("kind") == "redo" and (run.get("running") or not book.get("run")):
+            book["run"] = {k: run.get(k) for k in ("stage", "message", "running", "started_at", "finished_at")}
+    return jsonify({"success": True, "books": books, "active": sum(b["active"] for b in books)})
+
+
+@app.route('/api/queue/redos/clear', methods=['POST'])
+def clear_redo_history():
+    """Forget finished passage redos (all books, or one)."""
+    job_id = str((request.get_json(silent=True) or {}).get("job_id") or "") or None
+    redo_history.clear(REDO_HISTORY_PATH, job_id)
+    return jsonify({"success": True})
 
 
 @app.route('/api/queue', methods=['GET'])

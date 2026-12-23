@@ -40,6 +40,7 @@ def app_module(monkeypatch, tmp_path):
     import app as module
     monkeypatch.setattr(module, 'OUTPUT_DIR', tmp_path)
     monkeypatch.setattr(module, 'CONFIG_FILE', str(tmp_path / 'config.json'))
+    monkeypatch.setattr(module, 'REDO_HISTORY_PATH', tmp_path / 'redo_history.json')
     module._quality_pass_state.clear()
     return module
 
@@ -381,3 +382,23 @@ def test_scheduled_regeneration_pauses_on_daily_limit_only_when_asked(app_module
     assert tasks['1-0']['status'] == 'paused' and tasks['1-0']['pause_reason'] == 'quota'
     assert tasks['1-0']['resume_at'] == resume.isoformat()
     assert tasks['1-1']['status'] == 'failed'
+
+
+def test_finished_redos_stay_in_the_queue_after_the_book_is_reopened(app_module, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, 'jobs', {
+        'book1': {'collection_title': 'Lamp 13', 'chunks': [{'id': '1-43', 'speaker': 'narrator', 'text': 'Corvanes.'}],
+                  'regen_tasks': {'1-43': {'status': 'running', 'requested_at': '2026-12-22T20:57:00'}}}})
+    app_module._update_regen_status('book1', '1-43', status='completed', completed_at='2026-12-22T20:57:30')
+    app_module.redo_history.mark_still_flagged(app_module.REDO_HISTORY_PATH, 'book1', {'1-43': True}, None)
+    app_module.redo_history.record_run(app_module.REDO_HISTORY_PATH, {
+        'job_id': 'book1', 'started_at': '2026-12-22T20:56:59', 'message': 'Done: 1 passage regenerated'})
+    # Reopening the book for review replaces the job entry and its in-memory tasks.
+    app_module.jobs['book1'] = {'collection_title': 'Lamp 13', 'chunks': []}
+    client = app_module.app.test_client()
+    book = client.get('/api/queue/redos').get_json()['books'][0]
+    assert book['title'] == 'Lamp 13' and book['run']['message'] == 'Done: 1 passage regenerated'
+    passage = book['passages'][0]
+    assert (passage['chunk_id'], passage['status'], passage['still_flagged']) == ('1-43', 'completed', True)
+    assert passage['text'] == 'Corvanes.'
+    client.post('/api/queue/redos/clear', json={'job_id': 'book1'})
+    assert client.get('/api/queue/redos').get_json()['books'] == []
