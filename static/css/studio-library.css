@@ -2414,3 +2414,4 @@
     margin-top: 8px;
     color: var(--st-text-2, inherit);
 }
+#chunk-review-modal .redo-paused { border-style: dashed; border-color: var(--st-accent, #e2a04f); }

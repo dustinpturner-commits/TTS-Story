@@ -1991,6 +1991,9 @@ def _perform_chunk_regeneration(
         if chunk is None:
             raise ValueError("Chunk not found.")
         config_snapshot = copy.deepcopy(_hydrate_config_secrets(job_entry.get("config_snapshot") or load_config()))
+        # Pace against today's limits, the same as a resumed job does.
+        live = load_config()
+        config_snapshot.update({key: live[key] for key in RESUME_LIVE_SETTINGS if key in live})
         job_voice_assignments = copy.deepcopy(job_entry.get("voice_assignments") or {})
         job_dir = _job_dir_from_entry(job_id, job_entry)
         speaker = chunk.get("speaker") or "default"
@@ -2242,7 +2245,15 @@ def _schedule_chunk_regeneration(
     delivery_instruction: Optional[str] = None,
     emotion_strength: Optional[float] = None,
     spoken_text: Optional[str] = None,
+    pause_on_limits: bool = False,
 ):
+    """Queue one chunk for regeneration.
+
+    With ``pause_on_limits`` a provider limit (the day's allowance spent, or a
+    temporary failure) leaves the chunk "paused" with the reason and resume
+    time, so the caller can wait and try again the way a job does, instead of
+    marking it failed.
+    """
     requested_at = datetime.now().isoformat()
     normalized_voice = _normalize_voice_payload(voice_payload)
     normalized_engine = _normalize_engine_name(engine_override) if engine_override else None
@@ -2273,6 +2284,8 @@ def _schedule_chunk_regeneration(
                         jobs[job_id]["regen_tasks"][chunk_id]["status"] = "running"
                 if cancelled:
                     # Cancelled queued chunks retain their previous audio.
+                    _update_regen_status(job_id, chunk_id, status="cancelled",
+                                         completed_at=datetime.now().isoformat())
                     return
                 if not paused:
                     break
@@ -2282,6 +2295,18 @@ def _schedule_chunk_regeneration(
                                        engine_override=normalized_engine, delivery_instruction=delivery_instruction,
                                        emotion_strength=emotion_strength, spoken_text=spoken_text)
             _update_regen_status(job_id, chunk_id, status="completed", completed_at=datetime.now().isoformat())
+        except (GeminiQuotaExhausted, GeminiTemporaryError) as exc:
+            if not pause_on_limits:
+                logger.error("Chunk regeneration failed for job %s chunk %s: %s", job_id, chunk_id, exc)
+                _update_regen_status(job_id, chunk_id, status="failed", error=str(exc),
+                                     completed_at=datetime.now().isoformat())
+                return
+            quota = isinstance(exc, GeminiQuotaExhausted)
+            logger.info("Chunk regeneration paused for job %s chunk %s (%s): %s",
+                        job_id, chunk_id, "quota" if quota else "temporary error", exc)
+            _update_regen_status(job_id, chunk_id, status="paused", error=str(exc)[:300],
+                                 pause_reason="quota" if quota else "error",
+                                 resume_at=exc.resume_at.isoformat() if quota else None)
         except Exception as exc:  # noqa: BLE001
             logger.error("Chunk regeneration failed for job %s chunk %s: %s", job_id, chunk_id, exc, exc_info=True)
             _update_regen_status(
@@ -13274,6 +13299,8 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
     ``rewrites`` maps a chunk id to words the voice should say differently;
     the passage's script text is not changed.
     """
+    states: List[Optional[str]] = []
+    failed = cancelled = 0
     try:
         meta = json.loads((job_dir / "chunks_metadata.json").read_text(encoding="utf-8"))
         by_id = {str(c.get("id")): c for c in meta.get("chunks") or []}
@@ -13286,31 +13313,70 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
             restore_response = restore[0] if isinstance(restore, tuple) else restore
             if not (restore_response.get_json() or {}).get("success"):
                 raise RuntimeError("Could not open the book for regeneration.")
+            spoken_by_id: Dict[str, Optional[str]] = {}
             for chunk in to_fix:
                 chunk_id = str(chunk.get("id"))
-                script = str(chunk.get("text") or "").strip()
-                spoken = None
+                spoken_by_id[chunk_id] = None
                 if (rewrites or {}).get(chunk_id):
-                    spoken = apply_rewrites(str(chunk.get("text") or ""), rewrites[chunk_id]).strip()
-                if spoken:
-                    _schedule_chunk_regeneration(job_id, chunk_id, script, {}, spoken_text=spoken)
-                else:
-                    _schedule_chunk_regeneration(job_id, chunk_id, script, {})
+                    spoken_by_id[chunk_id] = apply_rewrites(str(chunk.get("text") or ""), rewrites[chunk_id]).strip() or None
+
+            def schedule(chunks: List[Dict[str, Any]]) -> None:
+                for chunk in chunks:
+                    chunk_id = str(chunk.get("id"))
+                    _schedule_chunk_regeneration(job_id, chunk_id, str(chunk.get("text") or "").strip(), {},
+                                                 spoken_text=spoken_by_id.get(chunk_id), pause_on_limits=True)
+
+            schedule(to_fix)
+            error_step, progress_at_error = 0, -1
             while True:
-                with queue_lock:
-                    tasks = (jobs.get(job_id) or {}).get("regen_tasks") or {}
-                    states = [tasks.get(str(c.get("id")), {}).get("status") for c in to_fix]
-                    errors = [tasks.get(str(c.get("id")), {}).get("error") for c in to_fix]
-                done = sum(1 for state in states if state in {"completed", "failed"})
-                _set_quality_pass(job_id, message=f"Regenerating ticked passages: {done} of {len(to_fix)}",
-                                  passages=[{"chunk_id": str(c.get("id")), "status": state or "queued",
-                                             "error": (str(err)[:200] if err else None)}
-                                            for c, state, err in zip(to_fix, states, errors)])
-                if done == len(to_fix):
+                while True:
+                    with queue_lock:
+                        tasks = (jobs.get(job_id) or {}).get("regen_tasks") or {}
+                        snapshot = [dict(tasks.get(str(c.get("id")), {})) for c in to_fix]
+                    states = [t.get("status") or "queued" for t in snapshot]
+                    done = sum(1 for state in states if state in {"completed", "failed", "cancelled"})
+                    _set_quality_pass(job_id, stage="regenerate",
+                                      message=f"Regenerating ticked passages: {done} of {len(to_fix)}",
+                                      resume_at=None,
+                                      passages=[{"chunk_id": str(c.get("id")), "status": state,
+                                                 "error": (str(t.get("error"))[:200] if t.get("error") else None)}
+                                                for c, state, t in zip(to_fix, states, snapshot)])
+                    if all(state in {"completed", "failed", "cancelled", "paused"} for state in states):
+                        break
+                    time.sleep(2)
+                paused = [(c, t) for c, t in zip(to_fix, snapshot) if t.get("status") == "paused"]
+                if not paused:
                     break
-                time.sleep(2)
+                # Wait the way a job does: until the daily reset, or 5 min, 15 min, 30 min, 1 h, 2 h.
+                finished = sum(1 for state in states if state == "completed")
+                quota_times = [t.get("resume_at") for _, t in paused if t.get("pause_reason") == "quota" and t.get("resume_at")]
+                if quota_times:
+                    resume = max(datetime.fromisoformat(value) for value in quota_times)
+                    if resume.tzinfo is None:
+                        resume = resume.replace(tzinfo=timezone.utc)
+                    reason = (f"The voice service's daily limit is used up. {len(paused)} passage"
+                              f"{'' if len(paused) == 1 else 's'} will continue after it resets")
+                else:
+                    if finished > progress_at_error:
+                        error_step = 0
+                    wait = ERROR_PAUSE_SCHEDULE_SECONDS[min(error_step, len(ERROR_PAUSE_SCHEDULE_SECONDS) - 1)]
+                    error_step += 1
+                    progress_at_error = finished
+                    resume = datetime.now(timezone.utc) + timedelta(seconds=wait)
+                    reason = (f"The voice service is failing for now. {len(paused)} passage"
+                              f"{'' if len(paused) == 1 else 's'} will be tried again")
+                local_resume = resume.astimezone()
+                _set_quality_pass(job_id, stage="paused", resume_at=resume.isoformat(),
+                                  message=f"{reason} at {local_resume.strftime('%I:%M %p').lstrip('0')} "
+                                          f"({local_resume.strftime('%a')}). Leave TTS-Story running.")
+                while datetime.now(timezone.utc) < resume:
+                    time.sleep(min(30.0, max(1.0, (resume - datetime.now(timezone.utc)).total_seconds())))
+                schedule([c for c, _ in paused])
+            states = [t.get("status") for t in snapshot]
             failed = sum(1 for state in states if state == "failed")
-            _set_quality_pass(job_id, regenerated=len(to_fix) - failed, regeneration_failed=failed,
+            cancelled = sum(1 for state in states if state == "cancelled")
+            _set_quality_pass(job_id, regenerated=sum(1 for state in states if state == "completed"),
+                              regeneration_failed=failed, regeneration_cancelled=cancelled,
                               stage="recheck", message="Checking the new takes…")
             if speech_check.Transcriber.available():
                 speech_check.check_job(job_dir, speech_check.Transcriber(model))
@@ -13325,9 +13391,10 @@ def _run_redo(job_id: str, job_dir: Path, model: str, chunk_ids: List[str],
                     passage["still_flagged"] = passage["chunk_id"] in still_ids
         _set_quality_pass(job_id, still_flagged=len(still), stage="rebuild", message="Rebuilding chapters…")
         _rebuild_library_all(job_id)
-        failed_note = f", {failed} failed" if to_fix and failed else ""
+        failed_note = (f", {failed} failed" if to_fix and failed else "") + \
+            (f", {cancelled} stopped" if to_fix and cancelled else "")
         _set_quality_pass(job_id, stage="done", message=(
-            f"Done: {len(to_fix)} passages regenerated{failed_note}, {len(still)} still flagged "
+            f"Done: {sum(1 for state in states if state == 'completed') if to_fix else 0} passages regenerated{failed_note}, {len(still)} still flagged "
             "(listen to these in Review flagged), book rebuilt."))
     except Exception as exc:
         logger.error("Redo failed for %s: %s", job_id, exc, exc_info=True)
@@ -14981,6 +15048,65 @@ def _compute_queue_positions(pending_ids: List[str], jobs_map: Dict[str, Dict[st
     not_yet_queued = sorted((job_id for job_id in outside if not jobs_map[job_id].get("_dispatched")), key=created)
     ordered = dispatched + [job_id for job_id in pending_ids if visible_queued(job_id)] + not_yet_queued
     return {job_id: index + 1 for index, job_id in enumerate(ordered)}
+
+
+REDO_QUEUE_STATUS_ORDER = {"running": 0, "queued": 1, "paused": 2, "failed": 3, "cancelled": 4, "completed": 5}
+
+
+def _redo_queue_title(job_id: str, job_info: Dict[str, Any]) -> str:
+    title = _queue_title_hint_from_entry(job_info) or job_info.get("_queue_title") or ""
+    if not title:
+        try:
+            metadata = load_job_metadata(OUTPUT_DIR / job_id) or {}
+            title = str(metadata.get("collection_title") or metadata.get("title") or "")
+        except Exception:
+            title = ""
+    return title or f"Job {job_id[:8]}"
+
+
+@app.route('/api/queue/redos', methods=['GET'])
+def get_redo_queue():
+    """Passage regenerations (redos) by book: these run beside the job queue, not in it."""
+    books = []
+    with queue_lock:
+        snapshot = [(job_id, dict(info), dict(info.get("regen_tasks") or {}))
+                    for job_id, info in jobs.items() if info.get("regen_tasks")]
+    for job_id, info, tasks in snapshot:
+        with _quality_pass_lock:
+            run = dict(_quality_pass_state.get(job_id) or {})
+        still = {p.get("chunk_id"): p.get("still_flagged") for p in run.get("passages") or []
+                 if run.get("kind") == "redo"}
+        passages = []
+        for chunk_id, task in tasks.items():
+            _, chunk = _find_chunk_record(info, chunk_id)
+            text = str((chunk or {}).get("text") or "")
+            passages.append({
+                "chunk_id": chunk_id,
+                "status": task.get("status") or "queued",
+                "speaker": (chunk or {}).get("speaker") or "",
+                "text": text[:160] + ("…" if len(text) > 160 else ""),
+                "requested_at": task.get("requested_at"),
+                "started_at": task.get("started_at"),
+                "completed_at": task.get("completed_at"),
+                "error": str(task.get("error"))[:200] if task.get("error") else None,
+                "still_flagged": still.get(chunk_id),
+            })
+        passages.sort(key=lambda p: (REDO_QUEUE_STATUS_ORDER.get(p["status"], 9), p.get("requested_at") or ""))
+        active = sum(1 for p in passages if p["status"] in ("queued", "running", "paused"))
+        latest = max((p.get("requested_at") or "" for p in passages), default="")
+        books.append({
+            "job_id": job_id,
+            "title": _redo_queue_title(job_id, info),
+            "active": active,
+            "passages": passages,
+            "run": {k: run.get(k) for k in ("kind", "stage", "message", "running", "started_at", "finished_at")}
+            if run else None,
+            "latest": latest,
+        })
+    books.sort(key=lambda b: b["latest"], reverse=True)  # newest first...
+    books.sort(key=lambda b: 0 if b["active"] else 1)    # ...with books that are still working on top
+    return jsonify({"success": True, "books": books,
+                    "active": sum(b["active"] for b in books)})
 
 
 @app.route('/api/queue', methods=['GET'])

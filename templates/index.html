@@ -10,8 +10,8 @@
     <link rel="stylesheet" href="/static/css/studio.css?v=1">
     <link rel="stylesheet" href="/static/css/studio-generate.css?v=1">
     <link rel="stylesheet" href="/static/css/studio-cast.css?v=2">
-    <link rel="stylesheet" href="/static/css/studio-queue.css?v=2">
-    <link rel="stylesheet" href="/static/css/studio-library.css?v=8">
+    <link rel="stylesheet" href="/static/css/studio-queue.css?v=4">
+    <link rel="stylesheet" href="/static/css/studio-library.css?v=9">
     <link rel="stylesheet" href="/static/css/studio-voices.css?v=1">
     <link rel="stylesheet" href="/static/css/studio-settings.css?v=2">
     <link rel="stylesheet" href="/static/css/tutorial.css?v=5">
@@ -380,10 +380,20 @@
                 </div>
             </div>
             <div class="screen-body queue-body">
-                <div id="queue-list" class="queue-list" aria-busy="true">
-                    <div class="queue-loading">Loading queue…</div>
+                <div class="queue-view-switch" role="tablist" aria-label="Queue views">
+                    <button type="button" class="queue-view-btn active" id="queue-view-jobs" role="tab" aria-selected="true" aria-controls="queue-jobs-view">Jobs</button>
+                    <button type="button" class="queue-view-btn" id="queue-view-redos" role="tab" aria-selected="false" aria-controls="redo-queue-view">Passage redos <span id="redo-queue-count" class="queue-view-count" hidden></span></button>
                 </div>
-                <p id="queue-footnote" class="queue-footnote" hidden>Jobs keep running if you switch pages. Paused jobs resume from their last checkpoint.</p>
+                <div id="queue-jobs-view" role="tabpanel" aria-labelledby="queue-view-jobs">
+                    <div id="queue-list" class="queue-list" aria-busy="true">
+                        <div class="queue-loading">Loading queue…</div>
+                    </div>
+                    <p id="queue-footnote" class="queue-footnote" hidden>Jobs keep running if you switch pages. Paused jobs resume from their last checkpoint.</p>
+                </div>
+                <div id="redo-queue-view" role="tabpanel" aria-labelledby="queue-view-redos" hidden>
+                    <p class="queue-footnote">Passages regenerated from Library review (Review flagged, or a passage's Regenerate button). They run beside the job queue. This list covers the time since TTS-Story was last started.</p>
+                    <div id="redo-queue-list" class="redo-queue-list"></div>
+                </div>
             </div>
         </div>
 
@@ -3406,8 +3416,8 @@
     <script src="/static/js/main.js?v=105"></script>
     <script src="/static/js/breeze-api.js?v=5"></script>
     <script src="/static/js/gemini-tts.js?v=15"></script>
-    <script src="/static/js/queue.js?v=10"></script>
-<script src="/static/js/library.js?v=75"></script>
+    <script src="/static/js/queue.js?v=12"></script>
+<script src="/static/js/library.js?v=76"></script>
 <script src="/static/js/voice-manager.js?v=20"></script>
 <script src="/static/js/settings.js?v=46"></script>
     <script src="/static/js/tutorial.js?v=10"></script>

@@ -92,7 +92,7 @@ def test_redo_regenerates_only_ticked_passages_rechecks_and_rebuilds(app_module,
         app_module.jobs[job_id] = {'regen_tasks': {}}
         return app_module.jsonify({'success': True})
 
-    def fake_schedule(job_id, chunk_id, text, voice):
+    def fake_schedule(job_id, chunk_id, text, voice, **kwargs):
         scheduled.append(chunk_id)
         path = job / 'chapter_01' / 'chunks' / 'tts_chunk_000000.wav'
         data, sr = sf.read(path)
@@ -242,7 +242,7 @@ def test_redo_sends_rewritten_words_but_keeps_the_script(app_module, monkeypatch
         app_module.jobs[job_id] = {'regen_tasks': {}}
         return app_module.jsonify({'success': True})
 
-    def fake_schedule(job_id, chunk_id, text, voice, spoken_text=None):
+    def fake_schedule(job_id, chunk_id, text, voice, spoken_text=None, **kwargs):
         calls.append((chunk_id, text, spoken_text))
         app_module.jobs[job_id]['regen_tasks'][chunk_id] = {'status': 'completed'}
     monkeypatch.setattr(app_module, 'restore_library_item_to_review', fake_restore)
@@ -304,3 +304,80 @@ def test_redo_ticks_and_rewrites_are_remembered_until_a_new_take(app_module, mon
     bad = {**rewrite, 'original': 'Lead'}
     assert client.post('/api/library/book1/speech-check/selection',
                        json={'chunk_id': '1-0', 'redo': True, 'rewrites': [bad]}).status_code == 400
+
+
+def test_redo_queue_lists_passage_regenerations_by_book(app_module, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, 'jobs', {
+        'book1': {'collection_title': 'Lamp 13', 'chunks': [{'id': '1-0', 'speaker': 'narrator', 'text': 'Gold.'},
+                                                            {'id': '1-1', 'speaker': 'cress', 'text': 'No.'}],
+                  'regen_tasks': {'1-0': {'status': 'completed', 'requested_at': '2026-12-22T20:09:00'},
+                                  '1-1': {'status': 'running', 'requested_at': '2026-12-22T20:09:01'}}},
+        'job2': {'status': 'completed'},
+    })
+    data = app_module.app.test_client().get('/api/queue/redos').get_json()
+    assert data['active'] == 1 and len(data['books']) == 1
+    book = data['books'][0]
+    assert book['title'] == 'Lamp 13'
+    assert [p['chunk_id'] for p in book['passages']] == ['1-1', '1-0']  # working first
+    assert book['passages'][1]['text'] == 'Gold.'
+
+
+@pytest.mark.parametrize('reason', ['quota', 'error'])
+def test_redo_waits_out_provider_limits_like_a_job(app_module, monkeypatch, tmp_path, reason):
+    from datetime import datetime, timedelta, timezone
+    job = make_book(tmp_path)
+    calls = []
+
+    def fake_restore(job_id):
+        app_module.jobs[job_id] = {'regen_tasks': {}}
+        return app_module.jsonify({'success': True})
+
+    def fake_schedule(job_id, chunk_id, text, voice, spoken_text=None, pause_on_limits=False):
+        calls.append(chunk_id)
+        assert pause_on_limits
+        if len(calls) == 1:  # first try hits the limit
+            resume = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+            app_module.jobs[job_id]['regen_tasks'][chunk_id] = {
+                'status': 'paused', 'pause_reason': reason, 'resume_at': resume if reason == 'quota' else None}
+        else:
+            app_module.jobs[job_id]['regen_tasks'][chunk_id] = {'status': 'completed'}
+    seen = []
+    original = app_module._set_quality_pass
+
+    def spy(job_id, **changes):
+        if changes.get('stage') == 'paused':
+            seen.append(changes['message'])
+        original(job_id, **changes)
+    monkeypatch.setattr(app_module, '_set_quality_pass', spy)
+    monkeypatch.setattr(app_module, 'ERROR_PAUSE_SCHEDULE_SECONDS', (1, 1))
+    monkeypatch.setattr(app_module, 'restore_library_item_to_review', fake_restore)
+    monkeypatch.setattr(app_module, '_schedule_chunk_regeneration', fake_schedule)
+    monkeypatch.setattr(app_module, '_rebuild_library_all', lambda job_id: None)
+    monkeypatch.setattr(app_module, 'jobs', {})
+    monkeypatch.setattr(speech_check.Transcriber, 'available', staticmethod(lambda: False))
+    app_module._run_redo('book1', job, 'fake', ['1-0'])
+    state = app_module._quality_pass_state['book1']
+    assert calls == ['1-0', '1-0'] and state['stage'] == 'done' and state['regenerated'] == 1, state
+    assert len(seen) == 1 and ('daily limit' in seen[0] if reason == 'quota' else 'failing for now' in seen[0])
+
+
+def test_scheduled_regeneration_pauses_on_daily_limit_only_when_asked(app_module, monkeypatch):
+    import time as _time
+    from datetime import datetime, timezone
+    from src.engines.gemini_quota import GeminiQuotaExhausted
+    resume = datetime(2026, 12, 23, 8, 0, tzinfo=timezone.utc)
+
+    def boom(*a, **k):
+        raise GeminiQuotaExhausted('daily limit', resume)
+    monkeypatch.setattr(app_module, '_perform_chunk_regeneration', boom)
+    monkeypatch.setattr(app_module, 'jobs', {'b': {'regen_tasks': {}}})
+    app_module.chunk_regen_controls.pop('b', None)
+    for chunk_id, pause in (('1-0', True), ('1-1', False)):
+        app_module._schedule_chunk_regeneration('b', chunk_id, 'Text.', {}, pause_on_limits=pause)
+    deadline = _time.time() + 5
+    tasks = app_module.jobs['b']['regen_tasks']
+    while _time.time() < deadline and not all(t['status'] in ('paused', 'failed') for t in tasks.values()):
+        _time.sleep(0.05)
+    assert tasks['1-0']['status'] == 'paused' and tasks['1-0']['pause_reason'] == 'quota'
+    assert tasks['1-0']['resume_at'] == resume.isoformat()
+    assert tasks['1-1']['status'] == 'failed'

@@ -727,3 +727,88 @@
         animation: none;
     }
 }
+
+/* Jobs / Passage redos switch */
+#queue-tab .queue-view-switch {
+    display: inline-flex;
+    gap: 2px;
+    margin: 0 0 14px;
+    padding: 2px;
+    border: 1px solid var(--st-border-control, #36322c);
+    border-radius: 8px;
+    background: var(--st-control, transparent);
+}
+#queue-tab .queue-view-btn {
+    border: 0;
+    border-radius: 6px;
+    padding: 5px 12px;
+    background: transparent;
+    color: var(--st-text-2, inherit);
+    cursor: pointer;
+    font: inherit;
+}
+#queue-tab .queue-view-btn.active {
+    background: var(--st-seg-active, #36322c);
+    color: var(--st-text-strong, inherit);
+}
+#queue-tab .queue-view-count {
+    display: inline-block;
+    min-width: 18px;
+    margin-left: 4px;
+    padding: 0 5px;
+    border-radius: 9px;
+    background: var(--st-accent, #e2a04f);
+    color: var(--st-accent-ink, #1b1916);
+    font-size: 12px;
+    text-align: center;
+}
+#queue-tab .queue-view-count[hidden] {
+    display: none;
+}
+#queue-tab .redo-queue-book {
+    margin: 0 0 14px;
+    padding: 10px 12px;
+    border: 1px solid var(--st-border, #2c2925);
+    border-radius: 8px;
+    background: var(--st-panel, transparent);
+}
+#queue-tab .redo-queue-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: baseline;
+}
+#queue-tab .redo-queue-head span,
+#queue-tab .redo-queue-run,
+#queue-tab .redo-queue-time,
+#queue-tab .redo-queue-speaker {
+    color: var(--st-text-3, inherit);
+}
+#queue-tab .redo-queue-run {
+    margin-top: 4px;
+    font-size: 13px;
+}
+#queue-tab .redo-queue-rows {
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+}
+#queue-tab .redo-queue-row {
+    display: grid;
+    grid-template-columns: 64px 190px 70px 1fr;
+    gap: 10px;
+    padding: 5px 0;
+    border-top: 1px solid var(--st-border-soft, #26231f);
+    font-size: 13px;
+}
+#queue-tab .redo-queue-id {
+    font-weight: 600;
+}
+#queue-tab .redo-queue-running .redo-queue-state { color: var(--st-accent, #e2a04f); }
+#queue-tab .redo-queue-failed .redo-queue-state { color: #d0694f; }
+#queue-tab .redo-queue-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+#queue-tab .redo-queue-paused .redo-queue-state { color: var(--st-accent, #e2a04f); font-style: italic; }

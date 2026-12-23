@@ -3144,7 +3144,7 @@ async function postFlagReview(jobId, action, body) {
 }
 
 const redoProgressDismissed = {};
-const REDO_STATUS_LABELS = {queued: 'waiting', running: 'generating…', completed: 'done', failed: 'failed'};
+const REDO_STATUS_LABELS = {queued: 'waiting', running: 'generating…', completed: 'done', failed: 'failed', paused: 'paused (limit)', cancelled: 'stopped'};
 
 function renderRedoProgress(jobId, state) {
     const box = document.getElementById('redo-progress');
@@ -3154,7 +3154,7 @@ function renderRedoProgress(jobId, state) {
         box.hidden = true;
         return;
     }
-    const done = passages.filter((p) => p.status === 'completed' || p.status === 'failed').length;
+    const done = passages.filter((p) => ['completed', 'failed', 'cancelled'].includes(p.status)).length;
     const percent = Math.round((done / passages.length) * 100);
     const finished = !state.running;
     const chips = passages.map((p) => {
@@ -3166,7 +3166,7 @@ function renderRedoProgress(jobId, state) {
     }).join('');
     box.innerHTML = `
         <div class="redo-progress-head">
-            <strong>${finished ? 'Regeneration finished' : 'Regenerating ticked passages'}</strong>
+            <strong>${finished ? 'Regeneration finished' : (state.stage === 'paused' ? 'Regeneration paused at the voice service limit' : 'Regenerating ticked passages')}</strong>
             <span>${done} of ${passages.length}${finished ? '' : ` · ${escapeHtml(state.message || '')}`}</span>
             ${finished ? '<button type="button" class="btn btn-ghost btn-xs" id="redo-progress-dismiss">Dismiss</button>' : ''}
         </div>

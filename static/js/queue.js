@@ -1116,6 +1116,7 @@ async function loadQueue() {
         if (data.success) {
             queueHasLoaded = true;
             displayQueue(data);
+            loadRedoQueue();
         } else {
             console.error('Error loading queue:', data.error);
             renderQueueLoadError();
@@ -2663,3 +2664,85 @@ function showReviewToast(message) {
         setTimeout(() => toast.remove(), 300);
     }, 2500);
 }
+
+
+// --- Passage redos: regenerations started from Library review ---------------
+const REDO_QUEUE_LABELS = {queued: 'Waiting', running: 'Generating…', completed: 'Done', failed: 'Failed', paused: 'Paused at the limit', cancelled: 'Stopped'};
+
+function redoQueueTime(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? '' : date.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+}
+
+async function loadRedoQueue() {
+    try {
+        const response = await fetch('/api/queue/redos');
+        const data = await response.json();
+        if (!response.ok || !data.success) return;
+        const count = document.getElementById('redo-queue-count');
+        if (count) {
+            count.hidden = !data.active;
+            count.textContent = data.active ? String(data.active) : '';
+        }
+        renderRedoQueue(data.books || []);
+    } catch (error) {
+        console.error('Error loading passage redos:', error);
+    }
+}
+
+function renderRedoQueue(books) {
+    const list = document.getElementById('redo-queue-list');
+    if (!list) return;
+    if (!books.length) {
+        list.innerHTML = '<div class="queue-empty">No passage redos since TTS-Story started.</div>';
+        return;
+    }
+    list.innerHTML = books.map((book) => {
+        const done = book.passages.filter((p) => p.status === 'completed').length;
+        const failed = book.passages.filter((p) => p.status === 'failed').length;
+        const summary = [book.active ? `${book.active} working` : '', `${done} done`, failed ? `${failed} failed` : '']
+            .filter(Boolean).join(' · ');
+        const run = book.run && book.run.kind === 'redo' && book.run.message && (book.run.running || book.run.stage === 'done')
+            ? `<div class="redo-queue-run">${escapeHtml(book.run.message)}</div>` : '';
+        const rows = book.passages.map((p) => {
+            let state = REDO_QUEUE_LABELS[p.status] || p.status;
+            if (p.status === 'completed' && p.still_flagged === true) state = 'Done · still flagged';
+            if (p.status === 'completed' && p.still_flagged === false) state = 'Done · matches the script';
+            const when = p.status === 'completed' || p.status === 'failed' ? redoQueueTime(p.completed_at)
+                : p.status === 'running' ? redoQueueTime(p.started_at) : redoQueueTime(p.requested_at);
+            return `<li class="redo-queue-row redo-queue-${escapeHtml(p.status)}">
+                <span class="redo-queue-id">#${escapeHtml(p.chunk_id)}</span>
+                <span class="redo-queue-state" ${p.error ? `title="${escapeHtml(p.error)}"` : ''}>${escapeHtml(state)}</span>
+                <span class="redo-queue-time">${escapeHtml(when)}</span>
+                <span class="redo-queue-text"><span class="redo-queue-speaker">${escapeHtml(p.speaker)}:</span> ${escapeHtml(p.text)}</span>
+            </li>`;
+        }).join('');
+        return `<section class="redo-queue-book">
+            <div class="redo-queue-head"><strong>${escapeHtml(book.title)}</strong><span>${escapeHtml(summary)}</span></div>
+            ${run}
+            <ul class="redo-queue-rows">${rows}</ul>
+        </section>`;
+    }).join('');
+}
+
+(function setupQueueViews() {
+    const show = (redos) => {
+        const jobsBtn = document.getElementById('queue-view-jobs');
+        const redosBtn = document.getElementById('queue-view-redos');
+        const jobsView = document.getElementById('queue-jobs-view');
+        const redosView = document.getElementById('redo-queue-view');
+        if (!jobsBtn || !redosBtn || !jobsView || !redosView) return;
+        jobsBtn.classList.toggle('active', !redos);
+        redosBtn.classList.toggle('active', redos);
+        jobsBtn.setAttribute('aria-selected', String(!redos));
+        redosBtn.setAttribute('aria-selected', String(redos));
+        jobsView.hidden = redos;
+        redosView.hidden = !redos;
+        if (redos) loadRedoQueue();
+    };
+    document.addEventListener('click', (event) => {
+        if (event.target.closest?.('#queue-view-jobs')) show(false);
+        if (event.target.closest?.('#queue-view-redos')) show(true);
+    });
+})();
